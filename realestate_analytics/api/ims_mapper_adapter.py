@@ -46,12 +46,13 @@ def map_groups(frame, cache_dir):
 def mapper_version():
     # Fingerprint executed method code, not a vendored algorithm or source file
     # that might have changed on disk without this worker being restarted.
+    # Marshal format 2 avoids reference flags that vary with runtime refcounts.
     return hashlib.sha256(b"".join([
-        marshal.dumps(IMSPropertyTypeMapper.__init__.__code__),
-        marshal.dumps(IMSPropertyTypeMapper.suggest_mapping.__code__),
-        marshal.dumps(IMSPropertyTypeMapper._suggest_mapping_refined.__code__),
-        marshal.dumps(IMSPropertyTypeMapper.generate_full_mapping_dataframe.__code__),
-        marshal.dumps(IMSPropertyTypeMapper.apply_property_types.__code__),
+        marshal.dumps(IMSPropertyTypeMapper.__init__.__code__, 2),
+        marshal.dumps(IMSPropertyTypeMapper.suggest_mapping.__code__, 2),
+        marshal.dumps(IMSPropertyTypeMapper._suggest_mapping_refined.__code__, 2),
+        marshal.dumps(IMSPropertyTypeMapper.generate_full_mapping_dataframe.__code__, 2),
+        marshal.dumps(IMSPropertyTypeMapper.apply_property_types.__code__, 2),
     ])).hexdigest()
 
 

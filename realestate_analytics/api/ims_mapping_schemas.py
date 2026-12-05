@@ -54,6 +54,20 @@ class ProvinceMappingBreakdown(BaseModel):
     rows: List[ProvinceMappingRow]
 
 
+class MlsidCountRow(BaseModel):
+    Type: Optional[str]
+    SubType: Optional[str]
+    Style: Optional[str]
+    Province: Optional[str]
+    MLSID: str
+    count: int
+
+
+class MlsidBreakdown(BaseModel):
+    missing_mlsid_count: int
+    rows: List[MlsidCountRow]
+
+
 class MappingReport(BaseModel):
     report_mode: Literal["elasticsearch", "csv"] = "elasticsearch"
     new_tuple_count: Optional[int] = None
@@ -77,3 +91,33 @@ class MappingReport(BaseModel):
     sources: MappingSources
     rows: List[MappingRow]
     province_breakdown: Optional[ProvinceMappingBreakdown] = None
+    mlsid_breakdown: Optional[MlsidBreakdown] = None
+
+
+class DatasetUpload(BaseModel):
+    batch_id: int
+    uploaded_at: str
+    files: List[str]
+    input_rows: int
+    batch_duplicates: int
+    inserted: int
+    changed: int
+    unchanged: int
+    dataset_revision: int
+
+
+class DatasetStatus(BaseModel):
+    row_count: int
+    written_date_start: Optional[str]
+    written_date_end: Optional[str]
+    dataset_revision: int
+    last_upload: Optional[DatasetUpload]
+    report_revision: Optional[int]
+    report_generated_at: Optional[str]
+
+
+class DatasetReport(BaseModel):
+    status: DatasetStatus
+    report: Optional[MappingReport]
+    stale: bool
+    issue: Optional[str]

@@ -1,13 +1,18 @@
-import { lookupOverrideLabel, sourceLabels, statusLabels } from './imsMappings';
-import type { LookupSource, MappingReport, MappingRow, ProvinceMappingBreakdown, ProvinceMappingRow } from './imsMappings';
+import { lookupOverrideLabel, sourceLabels, statusLabels, validMlsidRow } from './imsMappings';
+import type { LookupSource, MappingReport, MappingRow, MlsidCountRow, ProvinceMappingBreakdown, ProvinceMappingRow } from './imsMappings';
 
 const headers = ['Type', 'SubType', 'Style', 'Property Type', 'Count', 'Base mapping', lookupOverrideLabel,
   'Current source', 'Mapping check', 'Row snapshot', 'Report snapshot'];
 const provinceHeaders = ['View', 'Province', ...headers];
+const mlsidHeaders = ['View', 'Province', 'MLSID', ...headers];
 const legacyFormat = 'market-explorer-ims-report-v1';
 const provinceFormat = 'market-explorer-ims-report-v2';
+const mlsidFormat = 'market-explorer-ims-report-v3';
 type ProvinceSummary = Omit<ProvinceMappingBreakdown, 'rows'>;
-type ReportMetadata = Omit<MappingReport, 'rows' | 'province_breakdown'> & { province_breakdown?: ProvinceSummary };
+type ReportMetadata = Omit<MappingReport, 'rows' | 'province_breakdown' | 'mlsid_breakdown'> & {
+  province_breakdown?: ProvinceSummary;
+  mlsid_breakdown?: { missing_mlsid_count: number; row_count: number };
+};
 const record = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 const nonnegativeInteger = (value: unknown): value is number =>
@@ -39,6 +44,7 @@ function validProvinceRow(row: MappingRow): row is ProvinceMappingRow {
 function validMetadata(value: unknown): value is ReportMetadata {
   if (!record(value)) return false;
   const breakdown = value.province_breakdown;
+  const mlsid = value.mlsid_breakdown;
   return value.report_mode === 'csv' && value.complete === true
     && value.historical_provenance_available === false && typeof value.source_index === 'string'
     && typeof value.read_at === 'string' && Number.isFinite(Date.parse(value.read_at))
@@ -48,6 +54,7 @@ function validMetadata(value: unknown): value is ReportMetadata {
     && ['csv_input_row_count', 'csv_unidentified_row_count', 'new_tuple_count'].every(key => optionalCount(value[key]))
     && optionalString(value.rules_version)
     && record(value.sources) && validLookup(value.sources.algorithm_cache) && validLookup(value.sources.overrides)
+    && (mlsid === undefined || (record(mlsid) && nonnegativeInteger(mlsid.missing_mlsid_count) && nonnegativeInteger(mlsid.row_count)))
     && (breakdown === undefined || (record(breakdown)
       && ['row_count', 'tuple_count', 'new_tuple_count', 'conflict_tuple_count', 'conflict_document_count']
         .every(key => nonnegativeInteger(breakdown[key]))));
@@ -61,12 +68,14 @@ function spreadsheetText(value: string | null): string | null {
 }
 
 export function exportImsReportCsv(report: MappingReport, label: string) {
-  const { rows, province_breakdown: breakdown, ...metadata } = report;
+  const { rows, province_breakdown: breakdown, mlsid_breakdown: mlsid, ...metadata } = report;
   const { rows: provincialRows, ...summary } = breakdown || { rows: [] };
-  const snapshot = JSON.stringify({ format: breakdown ? provinceFormat : legacyFormat, label,
-    report: breakdown ? { ...metadata, province_breakdown: summary } : metadata });
+  const snapshot = JSON.stringify({ format: mlsid ? mlsidFormat : breakdown ? provinceFormat : legacyFormat, label,
+    report: { ...metadata, ...(breakdown && { province_breakdown: summary }),
+      ...(mlsid && { mlsid_breakdown: { missing_mlsid_count: mlsid.missing_mlsid_count, row_count: mlsid.rows.length } }) } });
   const serializeRow = (row: MappingRow, view: string, reportSnapshot: string) => [
-    ...(breakdown ? [view, view === 'By Province' ? spreadsheetText(row.Province ?? 'Unknown') : ''] : []),
+    ...(breakdown || mlsid ? [view, view === 'By Province' ? spreadsheetText(row.Province ?? 'Unknown') : ''] : []),
+    ...(mlsid ? [''] : []),
     spreadsheetText(row.Type), spreadsheetText(row.SubType), spreadsheetText(row.Style),
     spreadsheetText(row.property_type), row.count, spreadsheetText(row.algorithm_mapping),
     spreadsheetText(row.override_mapping), sourceLabels[row.mapping_source], statusLabels[row.lineage_status],
@@ -74,7 +83,11 @@ export function exportImsReportCsv(report: MappingReport, label: string) {
   ].map(quote).join(',');
   const lines = rows.map((row, index) => serializeRow(row, 'Combined', index === 0 ? snapshot : ''));
   const provinceLines = provincialRows.map(row => serializeRow(row, 'By Province', ''));
-  return '\ufeff' + [(breakdown ? provinceHeaders : headers).map(quote).join(','), ...lines, ...provinceLines].join('\r\n') + '\r\n';
+  const mlsidLines = mlsid?.rows.map(row => ['By MLSID', spreadsheetText(row.Province ?? 'Unknown'), spreadsheetText(row.MLSID),
+    spreadsheetText(row.Type), spreadsheetText(row.SubType), spreadsheetText(row.Style), '', row.count, '', '', '', '',
+    JSON.stringify(row), ''].map(quote).join(',')) ?? [];
+  return '\ufeff' + [(mlsid ? mlsidHeaders : breakdown ? provinceHeaders : headers).map(quote).join(','),
+    ...lines, ...provinceLines, ...mlsidLines].join('\r\n') + '\r\n';
 }
 
 const invalidReport = () => new Error('Choose an unmodified IMS mapping report CSV created by Export CSV.');
@@ -100,14 +113,16 @@ function* csvRecords(text: string) {
 export function importImsReportCsv(text: string): { report: MappingReport; label: string } {
   const records = csvRecords(text);
   const header = records.next().value;
-  const hasProvince = header?.length === provinceHeaders.length;
-  const expected = hasProvince ? provinceHeaders : headers;
+  const hasMlsid = header?.length === mlsidHeaders.length;
+  const hasViews = hasMlsid || header?.length === provinceHeaders.length;
+  const expected = hasMlsid ? mlsidHeaders : hasViews ? provinceHeaders : headers;
   if (!header || header.length !== expected.length || !expected.every((value, index) =>
     value === header[index] || (value === lookupOverrideLabel && header[index] === 'Manual override'))) {
     throw invalidReport();
   }
   const rows: MappingRow[] = [];
   const provincialRows: ProvinceMappingRow[] = [];
+  const mlsidRows: MlsidCountRow[] = [];
   let label: string | undefined;
   let metadata: ReportMetadata | undefined;
   try {
@@ -116,31 +131,39 @@ export function importImsReportCsv(text: string): { report: MappingReport; label
       const [rowSnapshot, reportSnapshot] = cells.slice(-2);
       if (!metadata) {
         const snapshot: unknown = JSON.parse(reportSnapshot);
-        if (!record(snapshot) || snapshot.format !== (hasProvince ? provinceFormat : legacyFormat)
+        if (!record(snapshot) || snapshot.format !== (hasMlsid ? mlsidFormat : hasViews ? provinceFormat : legacyFormat)
           || typeof snapshot.label !== 'string' || !validMetadata(snapshot.report)
-          || !!snapshot.report.province_breakdown !== hasProvince) throw invalidReport();
+          || !!snapshot.report.mlsid_breakdown !== hasMlsid
+          || (!hasMlsid && !!snapshot.report.province_breakdown !== hasViews)) throw invalidReport();
         label = snapshot.label;
         metadata = snapshot.report;
       } else if (reportSnapshot) {
         throw invalidReport();
       }
       const row: unknown = JSON.parse(rowSnapshot);
+      if (hasMlsid && cells[0] === 'By MLSID') {
+        if (!validMlsidRow(row)) throw invalidReport();
+        mlsidRows.push(row);
+        continue;
+      }
       if (!validRow(row)) throw invalidReport();
-      if (!hasProvince || cells[0] === 'Combined') rows.push(row);
-      else if (cells[0] === 'By Province' && validProvinceRow(row)) provincialRows.push(row);
+      if (!hasViews || cells[0] === 'Combined') rows.push(row);
+      else if (cells[0] === 'By Province' && metadata.province_breakdown && validProvinceRow(row)) provincialRows.push(row);
       else throw invalidReport();
     }
   } catch {
     throw invalidReport();
   }
   if (!metadata || label === undefined) throw invalidReport();
-  const { province_breakdown: summary, ...reportMetadata } = metadata;
-  const total = (group: MappingRow[]) => group.reduce((sum, row) => sum + row.count, 0);
+  const { province_breakdown: summary, mlsid_breakdown: mlsid, ...reportMetadata } = metadata;
+  const total = (group: { count: number }[]) => group.reduce((sum, row) => sum + row.count, 0);
   if (rows.length !== metadata.row_count || total(rows) !== metadata.document_count
-    || (summary && (provincialRows.length !== summary.row_count || total(provincialRows) !== metadata.document_count))) {
+    || (summary && (provincialRows.length !== summary.row_count || total(provincialRows) !== metadata.document_count))
+    || (mlsid && (mlsidRows.length !== mlsid.row_count || total(mlsidRows) + mlsid.missing_mlsid_count !== metadata.document_count))) {
     throw invalidReport();
   }
   const report: MappingReport = { ...reportMetadata, rows };
   if (summary) report.province_breakdown = { ...summary, rows: provincialRows };
+  if (mlsid) report.mlsid_breakdown = { missing_mlsid_count: mlsid.missing_mlsid_count, rows: mlsidRows };
   return { report, label };
 }

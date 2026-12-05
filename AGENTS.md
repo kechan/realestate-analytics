@@ -1,5 +1,28 @@
 # Repository Guidelines
 
+## Production ETL isolation — highest priority
+
+- PROD runs the ETL only. Keep production entry points, shared package
+  initializers, and ETL modules runnable with the existing PROD Python
+  environment. Their imports must be independent of the monitoring application
+  and its FastAPI, Starlette, Uvicorn, and Pydantic dependencies, including
+  imports inside functions or conditional branches.
+- Keep app-only Python code and dependencies in `realestate_analytics/api/`
+  and UI code and npm dependencies in `realestate_analytics/front-end/`.
+  Preserve the one-way dependency: the monitoring API may reuse existing ETL
+  code through read-only adapters. Keep app startup, report schemas, storage,
+  and UI build hooks out of ETL modules, package initializers, and entry points.
+- For monitoring changes, run the import-boundary check without executing ETL
+  jobs: `.venv/bin/python -B -m unittest discover -s tests -p 'test_etl_import_boundary.py'`.
+
+## Property-type mapping investigations
+
+- Use [Property-Type Mapping Gaps](docs/PROPERTY_TYPE_MAPPING_GAPS.md) for the IMS
+  sold-listing and active-listing findings, data sources, and open questions.
+  Use listing-level IMS records to validate locality-specific errors. Use raw
+  active-listing records for board and feed coverage because the ETL filters out
+  `searchCategoryType: 999` before classification.
+
 ## IMS CSV preview: production-code reuse and debugging
 
 - Treat the main analytics/ETL project as an immutable third-party dependency

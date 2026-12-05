@@ -1,6 +1,6 @@
 # Market Explorer
 
-A standalone React/TypeScript frontend for the read-only FastAPI serving API.
+A standalone React/TypeScript frontend for the FastAPI serving API and local IMS monitor.
 Canada is the home view, with province/territory browsing and a permanent GTA
 shortcut to the original regional map. Search and ancestry support Canadian locations.
 All geography and market data come through `/api/v1`. The browser never reads
@@ -157,54 +157,53 @@ through configuration without changing map components.
 
 ## IMS property type mapping
 
-Open <http://127.0.0.1:5173/ims-property-type-mapping>. Use **Choose Files** or
-drag one or more CSVs into the drop zone. Files are initially sorted by
-last-modified time, oldest first. Check the order with the drag handles or
-arrows before selecting **Compute property types**. After a manual reorder,
-new files are added at the bottom. The last occurrence
-of a listing wins, both across files and within a file. Selecting or dropping
-files does not upload automatically. Batch previews require Type, SubType,
-Style, Province, MLSID, MLSNumber, and WrittenDate in every file. Limits are 20
-files, 5 million input rows combined, and 100,000 unique normalized tuples.
-Uploads use temporary disk space as needed. Errors reject the preview instead
-of silently truncating it.
+Open <http://127.0.0.1:5173/ims-property-type-mapping> and use the IMS navigation
+rail to switch between **Upload CSVs**, **Mapping table**, and **Heatmap**.
+On **Upload CSVs**, use **Choose Files** or drag one or more CSVs into the drop
+zone. This page shows how many listings are stored, the actual `WrittenDate`
+range, and the last batch’s new, updated, unchanged, and duplicate counts.
+Files initially sort by last-modified time, oldest first. Check the order with
+the handles or arrows before selecting **Upload to DuckDB**. The last row
+wins within each file, across files, and across uploads. Import the history
+once, then upload each new drop. The limit is 20 full IMS CSVs and 5 million
+input rows per batch. A failed batch leaves the previous dataset available.
 
-The backend reuses the production `IMSPropertyTypeMapper` directly through a
-read-only adapter. Existing base mappings win; its real methods infer unseen
-tuples and apply manual overrides. Save and audit-file hooks are disabled.
-Tuple values are trimmed like the importer; existing propertyType CSV values
-are ignored. No Production query runs. Temporary upload storage is deleted.
-The API deduplicates before grouping by province, MLS board, MLS number, and
-sale year. It reports input rows, duplicates removed, and rows without a usable
-listing ID that were kept separately. A single legacy four-column CSV can still
-be previewed by row occurrence.
+Local FastAPI reads `IMS_DUCKDB_PATH` from its environment and creates the file
+on the first upload. Use the IMS monitoring dependencies in
+`realestate_analytics/api/requirements-ims-dataset.txt`. DuckDB storage and report
+refreshes run independently of the Production ES query.
 
-CSV results show the filename for a single file or the file count for a batch.
-They are distinct from stored classifications loaded from Production ES. Source
-controls retain each completed report without fetching. Failed computations
-keep the previous completed report visible. Search, sorting, filters, resizing,
-and 50-row display pages operate on the complete grouped result locally.
+Opening **Mapping table** or **Heatmap** refreshes the shared local report if
+listings or the mapping inputs changed, even when the listing count is unchanged.
+If refresh fails, the previous report remains available with the error and a retry.
+Search, sorting, filters, resizing, and paging use the completed report locally.
 
-Use **Export CSV** beside the pagination controls to save the full CSV preview.
-One file contains the table, summary counts, original run date, and mapping
-versions. Keep the exported file unchanged for **Import report**, which restores
-the saved result locally without the original IMS CSVs or a new computation.
+Use **Export CSV** above the MLSID heatmap or beside the Mapping table pagination
+to save the full report, including MLSID counts when available. Use **Import
+report** on **Upload CSVs** to view an exported snapshot without changing the
+local dataset. DuckDB keeps its own report across browser sessions.
 
 **Group by Province** starts off. Turning it on shows province-specific counts
 and conflicts from the same compute. CSV exports with a province breakdown
 include both sets of rows. Filter the **View** column to **Combined** or
-**By Province** before summing counts in a spreadsheet. Older exports open
-with the toggle disabled.
+**By Province** before summing counts in a spreadsheet. The **By MLSID** rows
+in newer exports count only retained sales with a usable MLSID.
+
+The **MLSID heatmap** groups columns by province and uses color to show what share
+of each tuple's sales belongs to an ID. Select a cell to see the exact count and
+share. Filter by tuple text, individual source fields, minimum sales, or
+distribution across IDs and provinces. Older saved reports still open in the
+Mapping table. Use **Local DuckDB** for the heatmap of the uploaded listings.
 
 Production queries remain available for occasional verification. Every **Query
 Production ES** or **Refresh from ES** action warns about CPU/disk cost and
 requires confirmation; Cancel sends no request. The full source scan uses
 sequential slices of one ES snapshot. The display page size does not limit its
-coverage. There are no automatic queries on mount, focus, or reconnection.
+coverage. Production ES queries are always explicit.
 
 The table includes tuple fields, property type, count, base mapping, manual
 override, source, and check status. Expand a source cell for weighted counts or
-the explanation for provenance limits. The CSV path uses the real mapper's
+the explanation for provenance limits. The local report uses the real mapper's
 current code, not a copied algorithm. Restart FastAPI after mapper source
 changes. The only user-approved copied business rule is the AB provincial
 exception, because production embeds it in ES-writing methods. See its code

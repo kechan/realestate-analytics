@@ -4,12 +4,13 @@ import { QueryClientProvider } from '@tanstack/react-query';
 import { queryClient } from './queries';
 import App from './App';
 import monitorStyles from './components/ImsMappingMonitor.module.css';
+import { getImsPage, imsPaths } from './domain/imsRoutes';
 import './global.css';
 
 const ImsMappingMonitor = lazy(() => import('./components/ImsMappingMonitor'));
 const path = window.location.pathname.replace(/\/$/, '');
-if (path === '/ims-mappings') window.history.replaceState(null, '', `/ims-property-type-mapping${window.location.search}${window.location.hash}`);
-const monitor = path === '/ims-property-type-mapping' || path === '/ims-mappings';
+if (path === '/ims-mappings') window.history.replaceState(null, '', `${imsPaths.table}${window.location.search}${window.location.hash}`);
+const monitor = getImsPage(path) !== undefined;
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode><QueryClientProvider client={queryClient}><Suspense fallback={monitor ? <div className={monitorStyles.page}>

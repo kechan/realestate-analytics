@@ -12,6 +12,7 @@ Optional environment variables:
 - `API_GEO_INDEX`: geography index; default `rlp_content_geo_4`.
 - `API_GEO_DETAILS_INDEX`: geography detail index; default `rlp_geo_details_en`.
 - `ANALYTICS_CACHE_DIR`: optional directory containing `geo_collection.dill`. Existing local configuration uses `/Users/kechan/tmp/listing_analytics_data`. When unset, geography fallback is disabled. Deploy the trusted snapshot alongside the standalone API and configure this directory there; the ETL project is not needed for geography/metrics serving. CSV preview additionally imports the existing production mapper as a read-only dependency.
+- `IMS_DUCKDB_PATH`: path to the optional local IMS dataset, for example the `ims_sold.duckdb` file beside the SoldAnalytics CSV drops. Use the monitoring dependencies in `requirements-ims-dataset.txt`. The file is opened only by local dataset requests and created on first upload. Keep FastAPI bound to localhost for this workflow.
 
 Start the serving app with the project environment:
 
@@ -33,13 +34,35 @@ detecting tuples with multiple classifications. Case and whitespace are retained
 curl --fail 'http://127.0.0.1:8013/api/v1/ims-mappings' -H 'accept: application/json'
 ```
 
-The frontend page is `/ims-property-type-mapping`. Its primary workflow is CSV
-preview. Choose File or drag one CSV onto the drop zone, then select **Compute
-property types**. Selecting or dropping a file does not upload or compute.
+The Mapping table is at `/ims-property-type-mapping`. Select **Production ES** to
+view stored classifications alongside the workspace’s local report options.
 Production queries run only after **Query Production ES** or **Refresh from ES**
 and explicit confirmation of the full-source-scan cost. Cancel sends no request.
 Filtering, sorting, result-source switching, and paging use completed results
 without further ES requests. No mapping or ES edits are offered.
+
+### Local IMS DuckDB dataset
+
+- `GET /api/v1/ims-dataset/status` returns the listing count, `WrittenDate` range,
+  current dataset revision, last upload counters, and last report revision.
+- `POST /api/v1/ims-dataset/uploads` streams an ordered batch with the same content
+  type and `X-IMS-CSV-Sizes` framing as CSV preview. `X-IMS-CSV-Names` contains a
+  percent-encoded JSON array of filenames in that order. The result is the new
+  dataset status. It accepts up to 20 original, 35-column IMS files and 5 million
+  input rows per batch. Validation errors return 422 and roll back the batch.
+- `GET /api/v1/ims-dataset/report` returns the last local report, its freshness,
+  and dataset status. `POST /api/v1/ims-dataset/report/refresh` builds a newer
+  result when the dataset or mapping inputs change. The Mapping table and Heatmap
+  use the same cached report. These endpoints access DuckDB and the local mapping
+  inputs without querying Elasticsearch.
+
+`ims_sold_listings` stores all source columns as text and preserves new columns
+in `extra_fields`. The primary key uses lowercase province, MLSID, and MLSNumber
+plus the year of the parsed `WrittenDate`. The last uploaded row wins. Identical
+reuploads record batch counts without incrementing the dataset revision. For
+local research, open the file read-only while the app is idle and query
+`ims_sold_analysis`, which adds parsed dates, prices, square footage, beds, baths,
+and coordinates alongside the raw values.
 
 ### Read-only CSV preview
 
@@ -59,7 +82,7 @@ Limits are 20 files, 5 million input rows combined, and 100,000 unique normalize
 source tuples. Uploads exceeding available temporary storage return HTTP 507.
 The parser reads chunks and the API deduplicates
 with vectorized operations before grouping. It uses the production document ID
-components (province, MLS board, MLS number, sale year), preserving the
+components (province, MLSID, MLS number, sale year), preserving the
 identifier text from the CSV. The last occurrence in upload and row order wins.
 A legacy single file with just the four mapping columns still counts all rows.
 Rows without a usable ID remain separate. The response reports
@@ -71,6 +94,12 @@ When there is a usable province value, the preview also returns
 Rows with unknown province remain included. The existing `rows` and top-level
 counts still describe the combined view. A tuple can have one type in each
 province and multiple types in the combined view.
+
+When the input has `MLSID`, `mlsid_breakdown` returns sparse `rows` with the
+exact preview tuple, `Province`, `MLSID`, and `count`, plus `missing_mlsid_count`.
+The sparse rows count the same retained records used for the mapping report.
+Their counts plus `missing_mlsid_count` equal `document_count`. MLSIDs are strings
+and retain leading zeros. This breakdown is produced by CSV preview.
 
 **Production code is an immutable third-party dependency.** The optional CSV
 path imports `IMSPropertyTypeMapper` through `api/ims_mapper_adapter.py`; it does

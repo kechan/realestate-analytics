@@ -45,8 +45,8 @@ interface Props {
   report?: MappingReport;
   label: string;
   busy: boolean;
-  onOpen: (snapshot: ReturnType<typeof importImsReportCsv>) => void;
-  onImportingChange: (importing: boolean) => void;
+  onOpen?: (snapshot: ReturnType<typeof importImsReportCsv>) => void;
+  onImportingChange?: (importing: boolean) => void;
 }
 
 export default function ImsReportControls({ report, label, busy, onOpen, onImportingChange }: Props) {
@@ -55,15 +55,16 @@ export default function ImsReportControls({ report, label, busy, onOpen, onImpor
   const [error, setError] = useState('');
   const disabled = busy || pending;
   const openReport = async (file: File) => {
+    if (!onOpen) return;
     setError('');
     setPending(true);
-    onImportingChange(true);
+    onImportingChange?.(true);
     try {
       onOpen(importImsReportCsv(await file.text()));
     } catch (problem) {
       setError(problem instanceof Error ? problem.message : 'Could not open the report CSV.');
     } finally {
-      onImportingChange(false);
+      onImportingChange?.(false);
       setPending(false);
     }
   };
@@ -81,13 +82,13 @@ export default function ImsReportControls({ report, label, busy, onOpen, onImpor
   };
   return <div className={styles.reportControls}>
     {report && <button type="button" disabled={disabled} onClick={exportReport}><Download size={14} aria-hidden="true" />Export CSV</button>}
-    <button type="button" disabled={disabled} onClick={() => input.current?.click()}><Upload size={14} aria-hidden="true" />Import report</button>
+    {onOpen && <><button type="button" disabled={disabled} onClick={() => input.current?.click()}><Upload size={14} aria-hidden="true" />Import report</button>
     <input ref={input} type="file" hidden aria-label="Open an exported IMS report" accept=".csv,text/csv"
       disabled={disabled} onChange={event => {
         const file = event.currentTarget.files?.[0];
         event.currentTarget.value = '';
         if (file) void openReport(file);
-      }} />
+      }} /></>}
     {error && <p className={styles.reportFileError} role="alert">{error}</p>}
   </div>;
 }

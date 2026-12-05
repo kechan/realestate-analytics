@@ -1,6 +1,5 @@
-"""Standalone, read-only analytics serving application."""
+"""Standalone analytics API with read-only access to production data."""
 import asyncio
-import errno
 import logging
 import os
 from pathlib import Path
@@ -20,7 +19,9 @@ from .dependencies import get_repository
 from .repository import MONTH, MissingDocument, Repository, UpstreamDataError, ESUnavailableError
 from .geo_cache import combined_provenance
 from .geometry_processing import NavigationGeometryProcessor
+from .ims_dataset_endpoints import router as ims_dataset_router
 from .ims_mapping_schemas import MappingReport
+from .ims_upload_body import csv_byte_lengths, stream_csv_body
 from .schemas import (GeoCollectionResponse, GeoDetailFeature, GeoFeature, GeoHierarchyResponse,
                       MetricDefinition, MetricsResponse, ProvinceChildrenResponse,
                       BoundaryRequest, BoundaryCollection)
@@ -55,6 +56,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Real Estate Analytics API", version="1.0.0", lifespan=lifespan)
+app.include_router(ims_dataset_router)
 origins = [x.strip() for x in os.getenv("ALLOW_ORIGINS", "http://localhost:3000").split(",") if x.strip()]
 app.add_middleware(CORSMiddleware, allow_origins=origins, allow_credentials=True,
                    allow_methods=["GET", "POST"], allow_headers=["*"])
@@ -109,16 +111,9 @@ async def preview_ims_csv(request: Request, repository: Repository = Depends(get
     media_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
     if media_type not in {"text/csv", "application/octet-stream", "application/vnd.ims.csv-batch"}:
         raise HTTPException(status_code=415, detail="Send a CSV or an IMS CSV batch")
-    lengths = None
-    sizes = request.headers.get("x-ims-csv-sizes")
-    if media_type == "application/vnd.ims.csv-batch" and sizes is None:
+    lengths = csv_byte_lengths(request, MAX_CSV_FILES)
+    if media_type == "application/vnd.ims.csv-batch" and lengths is None:
         raise HTTPException(status_code=422, detail="CSV batches require X-IMS-CSV-Sizes")
-    if sizes is not None:
-        parts = sizes.split(",")
-        if (not 1 <= len(parts) <= MAX_CSV_FILES or
-                any(not part.isascii() or not part.isdecimal() or len(part) > 19 or int(part) == 0 for part in parts)):
-            raise HTTPException(status_code=422, detail="Send the byte lengths of 1 to 20 non-empty CSVs")
-        lengths = [int(part) for part in parts]
     if not hasattr(repository, "ims_csv_lock"):
         repository.ims_csv_lock = asyncio.Lock()
     if repository.ims_csv_lock.locked():
@@ -141,31 +136,7 @@ async def preview_ims_csv(request: Request, repository: Repository = Depends(get
             streams = [uploads.enter_context(SpooledTemporaryFile(
                 max_size=spool_threshold, dir=upload_dir, mode="w+b"))
                 for _ in range(len(lengths) if lengths else 1)]
-            index = 0
-            remaining = lengths[0] if lengths else 0
-            try:
-                async for block in request.stream():
-                    if lengths is None:
-                        await asyncio.to_thread(streams[0].write, block)
-                        continue
-                    offset = 0
-                    while offset < len(block):
-                        if index == len(streams):
-                            raise HTTPException(status_code=422, detail="CSV byte lengths do not match the uploaded body")
-                        size_to_write = min(remaining, len(block) - offset)
-                        await asyncio.to_thread(streams[index].write, memoryview(block)[offset:offset + size_to_write])
-                        offset += size_to_write
-                        remaining -= size_to_write
-                        if remaining == 0:
-                            index += 1
-                            if index < len(streams):
-                                remaining = lengths[index]
-            except OSError as exc:
-                if exc.errno in {errno.ENOSPC, errno.EDQUOT}:
-                    raise HTTPException(status_code=507, detail=storage_error) from exc
-                raise
-            if lengths is not None and index != len(streams):
-                raise HTTPException(status_code=422, detail="CSV byte lengths do not match the uploaded body")
+            await stream_csv_body(request, streams, lengths)
             for stream in streams:
                 stream.seek(0)
             try:

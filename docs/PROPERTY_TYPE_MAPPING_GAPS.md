@@ -1,10 +1,69 @@
-# `searchCategoryType` Reliability Gaps — Active-Listing Property Type Mapping
+# Property-Type Mapping Gaps
 
-**Status:** confirmed, scoped at the province/board level (2026-10-17). Not yet root-caused upstream
-(whichever system assigns `searchCategoryType` per board) and no fix designed yet. This doc is the reference
-for that follow-up; see [TODO.md](../TODO.md).
+Sold IMS can assign a listing to the wrong type during ingestion. The active-listing
+query can omit a listing before classification. Absorption rate divides IMS sold
+counts by active inventory, and months of inventory uses the inverse. Holding sales
+fixed, missing inventory raises absorption and lowers months of inventory. Implementation
+follow-ups are tracked in [TODO.md](../TODO.md).
 
-## Summary
+## IMS sold listings
+
+The production mapper looks up `(Type, SubType, Style)` in a cache and infers only
+unseen tuples. Manual lookup overrides supersede the base mapping, then the Alberta
+duplex rule runs. The historical sold ETL uses the `propertyType` stored in
+`rlp_ims_sold_listing_current`. [IMS architecture](ARCHITECTURE.md#imspropertytypemapper)
+
+### Rare or ambiguous tuples
+
+Rare new combinations can lack enough information for a reliable assignment. A tuple
+can also receive a consistent but inaccurate label. Review frequency and mapping source
+in the IMS Mapping page, then inspect individual listings where the text fields are
+ambiguous. The multi-unit rules currently map `6 Units` to `COMMERCIAL` and `6-plex`,
+`6plex`, and `Sixplex` to `OTHER` in `suggest_mapping()`. Changing inference for an
+existing tuple requires reviewing its cached mapping and any override. Changes to stored
+labels also require refreshing the affected historical metrics.
+[Mapper rules](../realestate_analytics/utils/ims.py) · [Historical refresh notes](ARCHITECTURE.md#ims-bulk-update-operations)
+
+### Errors concentrated in a locality
+
+`Residential / N/R / 3-storey` can describe both freehold townhouses and genuine detached
+homes. The earlier Cornell review recorded 215 of 647 detached-labeled sales with this
+tuple. The separate IMS Property-Type Research app's local Markham snapshot, extracted
+2026-07-25, contains 10,221 sales across 2023–2026. In that snapshot the tuple accounts
+for **262 of 722 detached-labeled sales (36%) in Cornell** and **804 of 5,829 (14%) in the
+rest of Markham**. These shares measure potential exposure. Listing-level review is
+needed to establish the actual error rate and effect on local medians.
+
+Square footage and price are candidate signals. Of the 262 Cornell records, 69 had
+zero square footage recorded and 97 had exactly 2,000 sq. ft. Validate any proposed
+rule against reviewed examples in Cornell and elsewhere before applying it broadly.
+The local snapshot includes `Community`, `SquareFoot`, `SoldPrice`, and listing IDs.
+Its manifest is under `~/Developer/ims-property-type-research/var/snapshots/c65ed2a0-a495-4100-bbae-87c64d4a5e4c/`.
+
+### Saved report and programmatic access
+
+The [IMS Mapping page](http://127.0.0.1:5173/ims-property-type-mapping) groups computed
+or stored labels by tuple, with a province breakdown available in newer preview exports.
+The saved export `ims-mapping-report-2026-11-07.csv` captures the 2026-11-06
+evening run in Toronto. It covers 13 input CSVs,
+2,184,723 input rows and 1,837,847 retained records across 6,658 tuples. It reports
+zero conflicting and zero new tuples. The exact `Residential / N/R / 3-storey` tuple
+has 14,969 records, all Ontario and all labeled `DETACHED` in that preview. The report
+contains province-level counts, so use the listing-level snapshot or source CSVs to
+study Cornell. A single assigned label per tuple measures consistency. Ground truth
+requires independent listing evidence.
+
+**Import report** parses the exported CSV into browser memory. FastAPI has no route
+to retrieve that imported snapshot. Read the saved report CSV directly for the exact
+grouped results, including the original report metadata and serialized rows. For a
+province-aware export, use either `Combined` or `By Province` when totaling counts.
+`POST /api/v1/ims-mappings/preview` computes a fresh report from raw IMS CSVs.
+`GET /api/v1/ims-mappings` computes a separate report from production Elasticsearch.
+[Report workflow](../realestate_analytics/front-end/README.md#ims-property-type-mapping) · [API routes](../realestate_analytics/api/main.py)
+
+## Active listings and board/feed mapping
+
+### ETL filter
 
 `Datastore.property_type_query_mappings` (`realestate_analytics/data/es.py`) is the allow-list that
 `get_listings()` and `get_current_active_listings()` use to decide which active listings even enter the
@@ -32,12 +91,13 @@ pipeline — a different code path from the one described here.)
 
 This was written assuming `searchCategoryType` is a reliably-populated field across all boards. It isn't.
 
-## Confirmed scope (2026-10-17 investigation, via live PROD ES queries)
+### October 2026 production audit
 
-Checked `rlp_listing_current`, `transactionType: SALE` only (matching what `get_listings()` actually extracts),
-bucketed by `searchCategoryType`.
+On 2026-10-17, the audit counted `transactionType: SALE` in `rlp_listing_current`,
+bucketed by `searchCategoryType`. The table measures raw code shares. The inventory
+query also requires `listingStatus: ACTIVE` and applies the extra condition for code `101`.
 
-### Per-province rollup
+#### Per-province rollup
 
 | Province | Total SALE listings | Mapped % (101/102/103/104) | `999` % | `SEMI` (104) count |
 |---|---|---|---|---|
@@ -52,9 +112,9 @@ bucketed by `searchCategoryType`.
 | PE | 2,943 | 40.8% | 6.0% | 76 |
 | **NB** | 7,073 | **16.1%** | **56.1%** | 3 |
 
-ON and AB's major urban boards populate `searchCategoryType` reliably. Every other province degrades to some
-degree; **NB is the worst by far** — the majority of its entire active-listing book sits in `999`, not a
-regional pocket of it.
+ON and AB had the highest shares of codes 101–104 among the provinces checked.
+**NB had the lowest share**, with 56.1% of province-wide SALE records in `999`.
+The province aggregate leaves the distribution across individual NB boards open.
 
 Separately (not yet investigated further): `SEMI-DETACHED` (104) is near-zero in BC/SK/MB/NL/PE relative to
 ON/AB. Likely those boards/regions simply don't use that code for anything — a distinct, probably
@@ -64,7 +124,7 @@ Also noted in passing: a handful of junk `provState` values exist (`colombie-bri
 `nouvelle-ecosse`, `nouveau-brunswick`, `Ab`, `autreother` — French/typo variants of real codes), 1–129 docs
 each. Minor, separate data-quality issue, not pursued further.
 
-### BC city-level breakdown — the problem is regional/board-specific, not province-wide
+#### BC city-level breakdown
 
 Unlike NB, BC's province-wide 68.1%/9.0% numbers mask a sharp geographic split. Per-city breakdown
 (`provState: BC`, `transactionType: SALE`, bucketed by `city.keyword`):
@@ -73,8 +133,8 @@ Unlike NB, BC's province-wide 68.1%/9.0% numbers mask a sharp geographic split. 
 (87.2%), Kelowna (80.4%), Langley (84.9%), Coquitlam (92.0%), Abbotsford (83.9%), Kamloops (73.9%), Vernon
 (61.3%), Prince George (50.0%), Cranbrook (62.2%) — DETACHED/TOWNHOUSE well represented in all of these.
 
-**Vancouver Island — broken, uniformly:** every single Vancouver Island city checked shows `DETACHED`
-(103) = 0, `TOWNHOUSE` (102) = 0, `SEMI` (104) = 0, and a large `999` bucket:
+**Vancouver Island:** the cities checked show few or zero detached or townhouse codes,
+zero semi-detached codes, and sizable `999` buckets.
 
 | City | Total | Mapped % | `999` | DET | TH | SEMI | CONDO |
 |---|---|---|---|---|---|---|---|
@@ -95,11 +155,8 @@ Unlike NB, BC's province-wide 68.1%/9.0% numbers mask a sharp geographic split. 
 | Central Saanich | 142 | 23.9% | 68 | 0 | 0 | 0 | 34 |
 | Courtenay | 298 | 23.8% | 152 | 4 | 1 | 0 | 66 |
 
-Likely cause: whichever board(s) serve Vancouver Island (VIREB for most of the island, VREB for the south
-island/Victoria — MLS numbers sampled, e.g. `1049220`, are consistent with VREB) vs. REBGV/FVREB/OMREB etc.
-on the mainland. Not yet confirmed which board(s) exactly, or where in the feed the `searchCategoryType`
-assignment actually happens (outside this codebase — RLP's own ingestion from the board, not something
-`realestate_analytics` controls).
+The October audit grouped by city. Board and feed attribution for that snapshot and
+the upstream stage that assigns `searchCategoryType` remain open.
 
 **Effect on `mkt_trends`:** for every Vancouver Island geog_id, the `ALL` property-type aggregate is not
 really "all" — it's close to CONDO-only, because CONDO (101) is the one code that survives. The
@@ -107,7 +164,7 @@ DETACHED/SEMI/TOWNHOUSE breakdown is effectively dead, and `ALL`'s median asking
 months-of-inventory are silently skewed toward condo pricing/turnover rather than reflecting the whole
 market.
 
-### What `999` actually contains — not a clean category, a true gap
+#### What `999` contains
 
 Unlike `401`–`405` (COMMERCIAL_BUSINESS/INDUSTRIAL/OFFICE/RETAIL/OTHER-commercial), `501`/`502`
 (VACANT_LAND), `201`/`204` (DUPLEX/FOURPLEX investment) — all of which map cleanly to real, legitimately
@@ -128,20 +185,48 @@ types, not a legitimate separate bucket that's merely out of scope. This is the 
 Toronto's much smaller `999` bucket (45 SALE docs, 0.5%) looks similar in kind (mixed RES/CONDO/commercial)
 but trivial in scale — which is likely why this was never noticed via ON/AB data alone.
 
-## Why this matters
+### May 2024 AVMDataAnalysis archive
+
+The 2024-05-27 raw snapshot under `AVMDataAnalysis/cache/2024_05_27` resolves locally
+to `/Volumes/Samsung_T7/jumptools_gdrive/NLImageSearch/avm_listing_info/2024_05_27`.
+Reading the 21 `quickquote_prod_snapshot_2024_05_27_*.json` listing files yielded
+86,350 records with `transactionType = SALE` and `listingStatus = ACTIVE`, with no
+duplicate or missing `jumpId` in that cohort. The files preserve original fields
+including `boardType`, `feed`, `searchCategoryType`, `altSearchCategoryType`,
+`listingType`, `listingTypeKey`, and `propertyType`.
+
+| Province | Board | Active SALE | `999` count (%) | Feed carrying the `999`s |
+|---|---|---:|---:|---:|
+| BC | `VANCOUVERISLAND` | 1,897 | 209 (11.0%) | 11 |
+| BC | `VICTORIA` | 1,628 | 190 (11.7%) | 11 |
+| BC | `KAMLOOPS` | 818 | 132 (16.1%) | 39 |
+| NB | `MONCTON` | 995 | 86 (8.6%) | 32 |
+| NB | `SAINTJOHN` | 1,680 | 0 (0.0%) | |
+
+The archive shows board and feed concentrations and different mixes within `999`.
+Of the 399 Victoria and Vancouver Island `999` records, 372 had the freehold listing
+type key and 348 had null `propertyType`. Kamloops had 71 condo and 23 recreational
+listing type keys among its 132 `999` records. The Victoria and Vancouver Island
+boards still had 1,360 records coded detached and 232 coded townhouse. The October
+2026 city audit found those codes had largely disappeared across the Island cities
+checked. A matched comparison needs the same status, geographic grouping, and
+eligibility criteria on both dates to quantify the change and narrow its timing.
+
+### Impact on market trends
 
 - `ALL`/`DETACHED`/`TOWNHOUSE`/`SEMI-DETACHED` medians, counts, absorption rate, and months-of-inventory for
   any geog_id dominated by an affected board are silently wrong — not missing (which would be visible),
   but computed from a biased subset and presented as if representative.
-- This is worse for NB (province-wide, 56% excluded) than for BC (regional, Vancouver Island only).
+- In October, 56.1% of NB SALE records were in `999` alone. The BC province average
+  masked the much larger coverage gaps in the Island cities checked.
 - Nothing in the existing pipeline surfaces this — there's no alert or halt-gate condition for "most of this
   geog's listings got excluded by property-type filtering." It only surfaces via manual inspection like this.
 
-## Not yet done
+### Open investigation
 
-- Root-cause which board(s) feed Vancouver Island and NB, and whether `searchCategoryType` assignment is
-  fixable at the RLP ingestion layer (outside this repo) vs. something `realestate_analytics` needs to work
-  around.
+- Compare newer raw records by province, board, feed, and city using the same
+  eligibility criteria as the May baseline. Trace where `searchCategoryType` is
+  assigned and whether the affected rules can be fixed at the RLP ingestion layer.
 - City-level breakdown for NB/PE/NS (only done for BC so far) — unclear whether NB's problem is uniform
   province-wide or concentrated in specific boards/regions the way BC's is.
 - No remediation designed yet. Candidate directions (unevaluated):
@@ -153,7 +238,7 @@ but trivial in scale — which is likely why this was never noticed via ON/AB da
   - Push upstream: fix `searchCategoryType` assignment at the source for the affected boards, if that's
     within RLP's control.
 
-## How to reproduce / extend this investigation
+### Reproducing the October production audit
 
 Raw PROD ES queries used (no code changes needed, read-only):
 

@@ -142,6 +142,21 @@ class CSVPreviewTests(TestCase):
         self.assertEqual(result["new_tuple_count"], 0)
         self.assertEqual({(row["SubType"], row["property_type"]): row["count"] for row in result["rows"]},
                          {("Detached", "OTHER"): 5, ("Duplex", "DETACHED"): 1})
+        mlsid = result["mlsid_breakdown"]
+        self.assertEqual(mlsid["missing_mlsid_count"], 0)
+        self.assertEqual({(row["SubType"], row["Province"], row["MLSID"]): row["count"] for row in mlsid["rows"]}, {
+            ("Detached", "ON", "01"): 3, ("Detached", "ON", "02"): 1,
+            ("Detached", "BC", "01"): 1, ("Duplex", "ON", "01"): 1,
+        })
+
+    def test_mlsid_breakdown_accounts_for_missing_ids_and_provinces(self):
+        header = "Type,SubType,Style,Province,MLSID,MLSNumber,WrittenDate\n"
+        result = self.run_csv(header + "Residential,Detached,Bungalow,ON, ,A,2023-01-01\n"
+                              "Residential,Detached,Bungalow,,007,B,2023-01-01\n")
+        self.assertEqual(result["document_count"], 2)
+        self.assertEqual(result["mlsid_breakdown"], {"missing_mlsid_count": 1, "rows": [{
+            "Type": "Residential", "SubType": "Detached", "Style": "Bungalow", "Province": None, "MLSID": "007", "count": 1,
+        }]})
 
     def test_batch_requires_listing_columns_in_every_file(self):
         data = b"Type,SubType,Style,Province\nResidential,Detached,Bungalow,ON\n"
@@ -227,6 +242,7 @@ class CSVRouteTests(IsolatedAsyncioTestCase):
             combined = MappingReport.model_validate(batch.json())
             self.assertEqual((combined.csv_input_row_count, combined.document_count), (2, 1))
             self.assertEqual(combined.rows[0].property_type, "DETACHED")
+            self.assertEqual(combined.mlsid_breakdown.rows[0].count, 1)
             self.assertEqual(len(uploads), 7)
             self.assertTrue(all(stream.name is not None and stream.closed for stream in uploads))
             self.assertEqual(es.mock_calls, [])

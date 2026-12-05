@@ -1,5 +1,6 @@
 import type { GeoCollection, GeoDetail, Hierarchy, MarketMetrics, MetricDefinition, PropertyType, NavigationBoundaries } from './types';
-import type { MappingReport } from './domain/imsMappings';
+import type { DatasetReport, DatasetStatus, MappingReport } from './domain/imsMappings';
+import { validMlsidRow } from './domain/imsMappings';
 
 const BASE = (import.meta.env.VITE_API_BASE_URL || '/api/v1').replace(/\/$/, '');
 export class ApiError extends Error {
@@ -19,10 +20,13 @@ async function request<T>(path: string, signal: AbortSignal, valid: (data: unkno
     throw new ApiError(0, 'Could not reach the API. Check that FastAPI is running.');
   }
   if (!response.ok) {
-    if (rawFile) {
+    if (response.status === 404 && path.startsWith('/ims-dataset/')) {
+      throw new ApiError(404, 'The local IMS dataset endpoint is unavailable. Restart FastAPI with the current app code.');
+    }
+    if (rawFile || path.startsWith('/ims-dataset/')) {
       let detail = '';
       try { const problem: unknown = await response.json(); if (object(problem) && typeof problem.detail === 'string') detail = problem.detail; } catch { /* use the status fallback */ }
-      throw new ApiError(response.status, detail || 'The CSV preview could not be processed. Check the files and that FastAPI has been restarted.');
+      throw new ApiError(response.status, detail || 'The IMS request failed. Check that local FastAPI is running the current app.');
     }
     throw new ApiError(response.status, response.status === 404 ? 'No published data for this selection.'
       : response.status === 409 ? 'An IMS scan is already running. Wait for it to finish before trying again.'
@@ -42,11 +46,44 @@ const isMappingReport = (d: unknown) => object(d) && d.complete === true
   && d.historical_provenance_available === false && typeof d.document_count === 'number'
   && typeof d.tuple_count === 'number' && object(d.sources) && Array.isArray(d.rows)
   && d.rows.every(r => object(r) && typeof r.count === 'number' && typeof r.conflict === 'boolean'
-    && typeof r.mapping_source === 'string' && typeof r.lineage_status === 'string');
+    && typeof r.mapping_source === 'string' && typeof r.lineage_status === 'string')
+  && (d.mlsid_breakdown == null || (object(d.mlsid_breakdown)
+    && typeof d.mlsid_breakdown.missing_mlsid_count === 'number' && Number.isSafeInteger(d.mlsid_breakdown.missing_mlsid_count)
+    && d.mlsid_breakdown.missing_mlsid_count >= 0
+    && Array.isArray(d.mlsid_breakdown.rows) && d.mlsid_breakdown.rows.every(validMlsidRow)
+    && d.mlsid_breakdown.rows.reduce((sum, row) => sum + row.count, 0) + d.mlsid_breakdown.missing_mlsid_count === d.document_count));
+
+const nonnegativeInteger = (n: unknown) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
+const optionalText = (s: unknown) => s === null || typeof s === 'string';
+const isDatasetStatus = (d: unknown) => object(d) && nonnegativeInteger(d.row_count)
+  && nonnegativeInteger(d.dataset_revision) && optionalText(d.written_date_start) && optionalText(d.written_date_end)
+  && optionalText(d.report_generated_at) && (d.report_revision === null || nonnegativeInteger(d.report_revision))
+  && (d.last_upload === null || (object(d.last_upload) && typeof d.last_upload.uploaded_at === 'string'
+    && Array.isArray(d.last_upload.files) && d.last_upload.files.every(file => typeof file === 'string')
+    && ['batch_id', 'input_rows', 'inserted', 'changed', 'unchanged', 'batch_duplicates', 'dataset_revision']
+      .every(key => nonnegativeInteger((d.last_upload as Record<string, unknown>)[key]))));
+const isDatasetReport = (d: unknown) => object(d) && isDatasetStatus(d.status)
+  && typeof d.stale === 'boolean' && optionalText(d.issue) && (d.report === null || isMappingReport(d.report));
 
 export const api = {
   imsMappings(signal: AbortSignal) {
     return request<MappingReport>('/ims-mappings', signal, isMappingReport);
+  },
+  imsDatasetStatus(signal: AbortSignal) {
+    return request<DatasetStatus>('/ims-dataset/status', signal, isDatasetStatus);
+  },
+  uploadImsDataset(files: File[], signal: AbortSignal) {
+    return request<DatasetStatus>('/ims-dataset/uploads', signal, isDatasetStatus, new Blob(files), {
+      'content-type': 'application/vnd.ims.csv-batch',
+      'x-ims-csv-sizes': files.map(file => file.size).join(','),
+      'x-ims-csv-names': encodeURIComponent(JSON.stringify(files.map(file => file.name))),
+    });
+  },
+  imsDatasetReport(signal: AbortSignal) {
+    return request<DatasetReport>('/ims-dataset/report', signal, isDatasetReport);
+  },
+  refreshImsDatasetReport(signal: AbortSignal) {
+    return request<DatasetReport>('/ims-dataset/report/refresh', signal, isDatasetReport, {});
   },
   previewImsCSV(files: File[], signal: AbortSignal) {
     const isCSVReport = (d: unknown) => isMappingReport(d) && object(d) && d.report_mode === 'csv';

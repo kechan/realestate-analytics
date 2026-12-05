@@ -7,16 +7,39 @@
 .header nav a { display: flex; align-items: center; text-decoration: none; border-bottom: 3px solid transparent; color: var(--muted); padding-top: 3px; }
 .header nav a[aria-current] { color: var(--accent); border-color: var(--accent); font-weight: 650; }
 .readOnly { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
+.workspace { display: grid; grid-template-columns: 60px minmax(0, 1fr); min-height: calc(100dvh - 68px); }
+.rail { display: flex; flex-direction: column; gap: 7px; padding: 21px 8px; background: #23364a; }
+.rail a { position: relative; display: flex; align-items: center; justify-content: center; min-height: 44px; padding: 8px 4px; border-radius: 7px; color: #dbe5ee; text-decoration: none; text-align: center; font-size: 11px; }
+.railLabel { line-height: 1.2; }
+.rail a:hover { background: #334b62; }
+.rail a[aria-current=page] { color: white; background: #465e76; box-shadow: inset 3px 0 #8fbce1; font-weight: 700; }
+.rail a:focus-visible { outline: 2px solid #a9d0f0; outline-offset: -2px; }
+@media (min-width: 641px) {
+  .railLabel { position: absolute; z-index: 5; inset-block-start: 50%; inset-inline-start: calc(100% + 8px); transform: translateY(-50%); visibility: hidden; white-space: nowrap; padding: 8px 11px; border: 1px solid var(--border); border-radius: 8px; background: white; color: #23364a; box-shadow: 0 2px 8px #23364a24; font-size: 12px; font-weight: 600; }
+  .railLabel::before { content: ''; position: absolute; inset-block: 0; inset-inline-start: -9px; inline-size: 9px; }
+  .rail a:is(:hover, :focus-visible) .railLabel { visibility: visible; }
+}
 .main { max-width: 1800px; padding: 32px; margin: auto; display: flex; flex-direction: column; gap: 18px; }
+.workspace > .main { width: 100%; min-width: 0; margin-block: 0; }
 .titleRow { display: flex; justify-content: space-between; align-items: center; gap: 24px; }
 .eyebrow { font-size: 11px; font-weight: 650; text-transform: uppercase; letter-spacing: 1px; color: var(--muted); margin-bottom: 5px; }
 .titleRow h1 { font-size: clamp(26px, 3vw, 34px); letter-spacing: -1px; line-height: 1.25; }
+.heatmapTitle { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 14px; }
+.heatmapTitle .eyebrow { margin-bottom: 0; }
 .primary { border: 1px solid var(--accent); background: var(--accent); color: white; display: flex; gap: 8px; align-items: center; justify-content: center; padding: 11px 16px; border-radius: 7px; font-weight: 600; flex-shrink: 0; }
 .primary:disabled { opacity: .65; }
 .productionButton { display: flex; align-items: center; gap: 8px; border: 1px solid #d5dde7; background: white; color: #4b5a70; border-radius: 7px; padding: 10px 14px; flex-shrink: 0; font-size: 12px; }
 .productionButton:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
 .productionButton:disabled { opacity: .5; }
 .upload { padding: 22px 24px; border: 1px solid var(--border); border-radius: 9px; background: white; }
+.savedReport { margin-top: 18px; display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.savedReport h2 { font-size: 16px; margin-bottom: 4px; }
+.datasetStatus { margin-bottom: 18px; display: grid; gap: 12px; }
+.datasetStatus h2 { font-size: 16px; }
+.datasetStats { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 12px; }
+.datasetStats dt { font-size: 12px; color: var(--muted); }
+.datasetStats dd { font-size: 17px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.datasetStatus button, .reportIssue button { border: 1px solid #d5dde7; background: white; border-radius: 5px; padding: 6px 10px; margin-left: 8px; }
 .upload:not([open]) { padding-block: 13px; }
 .uploadSummary { display: block; cursor: pointer; list-style: none; }
 .uploadSummary::-webkit-details-marker { display: none; }
@@ -92,6 +115,12 @@
 .filters .search { flex-direction: row; align-items: center; border: 1px solid #d5dde7; border-radius: 6px; padding: 0 10px; height: 37px; flex: 1; min-width: 220px; }
 .search input { border: 0; background: transparent; outline: none; min-width: 0; width: 100%; padding: 8px 0; font-size: 13px; }
 .search:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
+.tupleFilter { margin: 0 20px 14px; border: 1px solid var(--border); border-radius: 6px; padding: 8px 12px 12px; min-width: 0; }
+.tupleFilter legend { padding: 0 4px; font-size: 12px; font-weight: 600; color: #26374b; }
+.tupleFields { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.tupleFields label { display: grid; gap: 5px; font-size: 11px; color: var(--muted); }
+.tupleFields input { width: 100%; min-width: 0; height: 37px; padding: 0 10px; border: 1px solid #d5dde7; border-radius: 6px; font-size: 13px; }
+.tupleFields input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .tableToolbar { display: flex; align-items: center; gap: 18px; padding: 0 20px 14px; font-size: 12px; color: var(--muted); }
 .checkbox { display: inline-flex; align-items: center; gap: 6px; color: #26374b; }
 .checkbox input { accent-color: var(--accent); }
@@ -113,8 +142,6 @@
   .provinceSwitch input:checked + .switchTrack { border-color: Highlight; background: Highlight; }
   .provinceSwitch input:checked + .switchTrack::before { background: HighlightText; }
 }
-.tableToolbar > span { margin-left: auto; }
-.tableToolbar button { border: 0; background: none; color: var(--accent); padding: 0; }
 .scroll { overflow: auto; max-height: min(60dvh, 640px); }
 .scroll table { border-collapse: collapse; table-layout: fixed; font-size: 12px; text-align: left; }
 .scroll caption { text-align: left; padding: 10px 20px; color: var(--muted); font-size: 11px; border-top: 1px solid var(--border); background: #fbfcfe; }
@@ -153,10 +180,34 @@
 .pagination button { border: 1px solid #d5dde7; background: white; border-radius: 5px; padding: 6px 10px; }
 .pagination button:disabled { opacity: .4; }
 .reportControls { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 8px; }
-.reportControls button { display: inline-flex; align-items: center; gap: 6px; border: 1px solid #d5dde7; background: white; border-radius: 5px; padding: 6px 10px; }
+.reportControls button, .heatmapReset { display: inline-flex; align-items: center; gap: 6px; border: 1px solid #d5dde7; background: white; border-radius: 5px; padding: 6px 10px; }
+.heatmapActions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .reportControls button:disabled { opacity: .4; }
 .reportControls .reportFileError { flex-basis: 100%; color: var(--accent); }
 .noRows { padding: 40px 20px; text-align: center; color: var(--muted); }
+.filterBar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 9px 20px; font-size: 12px; border-bottom: 1px solid var(--border); }
+.filterToggle { display: inline-flex; align-items: center; gap: 5px; padding: 5px 0; border: 0; background: transparent; font-weight: 650; }
+.filterToggle[aria-expanded=true] svg { transform: rotate(90deg); }
+.groupedRows { margin-inline-start: auto; color: var(--muted); }
+.clearFilters { border: 0; background: none; color: var(--accent); padding: 5px; }
+.heatmapPatterns { padding: 0 20px 8px; flex-wrap: wrap; }
+.heatmapReadout { padding: 10px 20px; color: var(--muted); background: #f8fafc; font-size: 12px; }
+.filters input[type=number] { width: 120px; min-height: 37px; border: 1px solid #d5dde7; border-radius: 6px; padding: 0 10px; }
+.heatmapScroll { overflow: auto; max-height: min(60dvh, 640px); }
+.heatmapScroll table { border-spacing: 0; width: max-content; min-width: 100%; text-align: center; font-size: 12px; }
+.heatmapScroll thead { position: sticky; top: 0; z-index: 2; background: #f4f6f9; color: #4b5a70; }
+.heatmapScroll th, .heatmapScroll td { border-bottom: 1px solid var(--border); }
+.heatmapScroll thead th { white-space: nowrap; padding: 8px 10px; }
+.heatmapScroll td { min-width: 59px; padding: 3px; }
+.heatmapScroll td.numeric { padding: 8px 12px; }
+.heatmapScroll .heatmapTuple { position: sticky; left: 0; min-width: 165px; max-width: 245px; text-align: left; padding: 8px 12px; background: #fbfcfe; box-shadow: 1px 0 var(--border); }
+.heatmapScroll tbody .heatmapTuple { z-index: 1; font-weight: 500; overflow-wrap: anywhere; }
+.heatmapScroll .heatmapGroup { border-left: 1px solid var(--border); }
+.heatCell { width: 100%; border: 0; border-radius: 4px; padding: 7px 6px; color: #142d43; font-weight: 650; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.heatCell:hover { box-shadow: inset 0 0 0 1px #577f99; }
+.heatCell:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.heatZero { color: #8794a4; }
+.visuallyHidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .lookups { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; padding: 14px 0; }
 .lookups h3 { font-size: 12px; margin-bottom: 6px; }
 .lookups code { font-size: 11px; overflow-wrap: anywhere; }
@@ -183,13 +234,23 @@
   .filters .search { flex-basis: 100%; }
   .filters > label:not(.search) { flex: 1; min-width: 120px; }
   .filters select { min-width: 0; width: 100%; }
+  .tupleFilter { margin-inline: 14px; }
   .tableToolbar { padding: 0 14px 12px; flex-wrap: wrap; gap: 10px; }
   .pagination { padding: 14px; flex-wrap: wrap; }
   .pagination > div { flex-wrap: wrap; gap: 12px; }
   .lookups { grid-template-columns: 1fr; }
 }
 @media (max-width: 450px) {
+  .tupleFields { grid-template-columns: 1fr; gap: 8px; }
   .header { gap: 0; padding-top: 12px; }
   .header nav { order: 3; flex-basis: 100%; min-height: 44px; }
   .readOnly { font-size: 11px; }
+}
+@media (max-width: 640px) {
+  .workspace { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; }
+  .rail { flex-direction: row; gap: 5px; padding: 6px 12px; }
+  .rail a { flex: 1; gap: 5px; }
+  .rail a[aria-current=page] { box-shadow: inset 0 -2px #8fbce1; }
+  .heatmapScroll .heatmapTuple { min-width: 125px; max-width: 160px; }
+  .filterBar, .heatmapPatterns, .heatmapReadout { padding-inline: 14px; }
 }

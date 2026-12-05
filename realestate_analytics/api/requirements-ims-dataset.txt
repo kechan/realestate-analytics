@@ -1,0 +1,3 @@
+# Optional local IMS monitoring storage. Production ETL does not install this file.
+-r requirements-ims-monitor.txt
+duckdb==1.3.0

@@ -77,7 +77,7 @@ def _count_csvs(streams):
                     # Preserve original MLS identifier text, including leading zeros.
                     year = frame.pop("WrittenDate").str.extract(r"^(\d{4})-\d{2}-\d{2}(?:T| |$)", expand=False)
                     province = frame["Province"].astype("string").str.lower()
-                    board = frame.pop("MLSID").str.lower()
+                    board = frame["MLSID"].str.lower()
                     listing = frame.pop("MLSNumber").str.lower()
                     key = province + "-" + board + "-" + listing + "-" + year
                     identified = province.str.strip().ne("") & board.str.strip().ne("") & listing.str.strip().ne("")
@@ -97,7 +97,20 @@ def _count_csvs(streams):
         unidentified = input_rows
     values[TUPLE] = values[TUPLE].transform(_clean)
     counts = values.groupby(REQUIRED_COLUMNS, dropna=False, sort=False).size().reset_index(name="count")
-    return counts, len(values), input_rows, unidentified
+    mlsid_breakdown = None
+    if "MLSID" in values:
+        ids = values["MLSID"].str.strip().str.lower().replace("", pd.NA)
+        known = ids.notna()
+        groups = values.loc[known, REQUIRED_COLUMNS].assign(
+            MLSID=ids[known],
+            Province=values.loc[known, "Province"].astype("string").str.strip().str.upper().replace("", pd.NA),
+        )
+        rows = groups.groupby([*TUPLE, "Province", "MLSID"], dropna=False, sort=False).size().reset_index(name="count")
+        mlsid_breakdown = {
+            "missing_mlsid_count": int((~known).sum()),
+            "rows": json.loads(rows.to_json(orient="records", force_ascii=False)),
+        }
+    return counts, len(values), input_rows, unidentified, mlsid_breakdown
 
 
 def csv_preview(stream, cache_dir):
@@ -136,7 +149,16 @@ def _grouped_result(rows, tuple_fields):
 
 def csv_batch_preview(streams, cache_dir):
     """Deduplicate listings before grouping and running the read-only mapper."""
-    counts, document_count, input_rows, unidentified = _count_csvs(streams)
+    counts, document_count, input_rows, unidentified, mlsid_breakdown = _count_csvs(streams)
+    result = mapping_report_from_counts(counts, document_count, mlsid_breakdown, cache_dir)
+    result.update(csv_input_row_count=input_rows, csv_unidentified_row_count=unidentified)
+    return result
+
+
+def mapping_report_from_counts(counts, document_count, mlsid_breakdown, cache_dir):
+    """Classify aggregated source tuples without writing mapper inputs."""
+    if cache_dir is None:
+        raise MappingFilesUnavailable("Set ANALYTICS_CACHE_DIR to the current IMS mapping files")
 
     _, base_info = _lookup(cache_dir, "ims_property_type_mapping_v4_df", "Inferred", "algorithm_mapping", keep_null_values=True)
     _, override_info = _lookup(cache_dir, "ims_property_type_lookup_df", "propertyType", "override_mapping")
@@ -181,8 +203,7 @@ def csv_batch_preview(streams, cache_dir):
     values["unexplained_count"] = np.where(~known, values["count"], 0)
     values = values.rename(columns={"propertyType": "property_type"})
     rows = _group_mappings(values, TUPLE)
-    result = {"document_count": document_count, "csv_input_row_count": input_rows,
-            "csv_unidentified_row_count": unidentified, "tuple_count": len(keys), **_grouped_result(rows, TUPLE),
+    result = {"document_count": document_count, "tuple_count": len(keys), **_grouped_result(rows, TUPLE),
             "different_document_count": 0, "unexplained_document_count": int(rows["unexplained_count"].sum()),
             "missing_property_type_count": int(rows.loc[rows["missing_property_type"], "count"].sum()),
             "sources": {"algorithm_cache": base_info, "overrides": override_info},
@@ -200,4 +221,6 @@ def csv_batch_preview(streams, cache_dir):
             "tuple_count": len(values[province_keys].drop_duplicates()),
             "new_tuple_count": len(values.loc[values["base_origin"].eq("algorithm"), province_keys].drop_duplicates()),
         }
+    if mlsid_breakdown is not None:
+        result["mlsid_breakdown"] = mlsid_breakdown
     return result
