@@ -265,6 +265,40 @@ class Datastore:
     else:
       self.logger.info(f"Alias '{alias_name}' already exists.")
 
+  # ── mkt_trends index-level `_meta` ──────────────────────────────────────────────────────────────
+  # `_meta` is app metadata stored in the mapping of the index behind the mkt_trends alias. It is not a
+  # field and ES ignores it. Key `new_ims_just_imported` is a handshake flag:
+  #   - set True by the IMS import workflow after a fully successful IMS import;
+  #   - while True, each province's SoldMedianMetricsProcessor run stamps `sold_metrics_last_updated`
+  #     on its own docs;
+  #   - reset to False once after the historic-metrics province loop (scripts/run_all_etl.sh).
+  # A missing `_meta` or missing key means False. ES errors are NOT swallowed (fail loud).
+  # Permissions: reading needs `view_index_metadata`, writing needs `manage` on the index.
+
+  NEW_IMS_JUST_IMPORTED_KEY = 'new_ims_just_imported'
+
+  def get_mkt_trends_meta(self) -> Dict[str, Any]:
+    """Return the mkt_trends index `_meta` as a dict ({} if the index has no `_meta`)."""
+    mapping = self.es.indices.get_mapping(index=self.mkt_trends_index_name)
+    if len(mapping) != 1:
+      raise ValueError(f"Expected '{self.mkt_trends_index_name}' to resolve to exactly one index, got {list(mapping)}")
+    (index_body,) = mapping.values()
+    return dict(index_body['mappings'].get('_meta') or {})
+
+  def set_mkt_trends_meta_key(self, key: str, value: Any) -> None:
+    """
+    Set one key in the mkt_trends index `_meta`, keeping all other keys.
+    PUT _mapping replaces `_meta` as a whole, so this reads, merges, then writes. Creates `_meta` if absent.
+    """
+    meta = self.get_mkt_trends_meta()
+    meta[key] = value
+    self.es.indices.put_mapping(index=self.mkt_trends_index_name, body={"_meta": meta})
+    self.logger.info(f"Set _meta.{key}={value!r} on '{self.mkt_trends_index_name}'")
+
+  def is_new_ims_just_imported(self) -> bool:
+    """True only if `_meta.new_ims_just_imported` is exactly boolean True; missing `_meta`/key -> False."""
+    return self.get_mkt_trends_meta().get(self.NEW_IMS_JUST_IMPORTED_KEY) is True
+
   def create_ims_sold_listing_index(self):
     """
     Create the IMS sold listings index with versioned name and alias.

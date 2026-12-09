@@ -133,7 +133,8 @@ MKT_TRENDS_INDEX_MAPPING = {
           }
         }
       },
-      "last_updated": {"type": "date"}
+      "last_updated": {"type": "date"},
+      "sold_metrics_last_updated": {"type": "date", "format": "yyyy-MM-dd"}
     }
   }
 }

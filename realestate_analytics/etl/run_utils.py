@@ -324,6 +324,54 @@ def send_absorption_rate_fetch_failure_alert(job_id: str, prov_code: str, error:
     logging.error(f"Failed to send absorption rate fetch failure alert: {e}")
 
 
+def send_sold_metrics_stamp_failure_alert(job_id: str, prov_code: str, error: str):
+  """
+  Send email alert when SoldMedianMetricsProcessor fails to read _meta.new_ims_just_imported or to stamp
+  `sold_metrics_last_updated` on a province's mkt_trends docs.
+
+  This is a tolerated (non-blocking) failure: the date is secondary to the sold metrics themselves, so the
+  error is swallowed, load() still succeeds and the run continues - this email is the only place it is
+  surfaced. The fix is to patch the date manually for the affected province's docs.
+
+  Args:
+      job_id: The ETL job identifier
+      prov_code: Province code (e.g., 'ON', 'BC')
+      error: Description of the failure (e.g. str(exception))
+  """
+  try:
+    _ = load_dotenv(find_dotenv())
+    sender_email = os.getenv('ANALYTICS_ETL_SENDER_EMAIL')
+    receiver_emails = os.getenv('ANALYTICS_ETL_RECEIVER_EMAILS', '').split(',')
+    email_password = os.getenv('ANALYTICS_ETL_EMAIL_PASSWORD')
+
+    if not sender_email or not email_password or not receiver_emails:
+      logging.warning("Email credentials not configured. Sold metrics stamp failure alert not sent.")
+      return
+
+    subject = f"⚠️ Sold Metrics: sold_metrics_last_updated Not Stamped for {prov_code} (tolerated) - {job_id}"
+    html_content = f"""
+    <html>
+      <body>
+        <h2 style="color:orange">⚠️ sold_metrics_last_updated Stamp Failure (Tolerated)</h2>
+        <p><strong>Job ID:</strong> {job_id}</p>
+        <p><strong>Province:</strong> {prov_code}</p>
+        <p><strong>Error:</strong> {error}</p>
+        <p>Reading <code>_meta.new_ims_just_imported</code> on the mkt_trends index, or stamping
+        <code>sold_metrics_last_updated</code> on {prov_code}'s docs, failed. The sold metrics themselves were
+        loaded successfully and the ETL run continues - it does not fail or halt.</p>
+        <p><strong>Action Required:</strong> If a new IMS import was flagged for this run, set
+        <code>sold_metrics_last_updated</code> manually on {prov_code}'s docs to this run's date.
+        Check the job log for the full traceback.</p>
+      </body>
+    </html>
+    """
+
+    send_email_alert(subject, html_content, sender_email, receiver_emails, email_password)
+    logging.info("Sold metrics stamp failure alert email sent successfully")
+  except Exception as e:
+    logging.error(f"Failed to send sold metrics stamp failure alert: {e}")
+
+
 def send_etl_error_alert(job_id: str, context: str, error: str):
   """
   General-purpose email alert for an ETL failure that a processor wants to surface

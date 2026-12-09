@@ -3,12 +3,14 @@ import pandas as pd
 import numpy as np
 
 import logging, gc
+from collections import Counter
 
 from datetime import datetime, date, timedelta
 import pytz
 from tqdm.auto import tqdm
 
 from .base_etl import BaseETLProcessor
+from .run_utils import send_sold_metrics_stamp_failure_alert
 from ..data.caching import FileBasedCache
 from ..data.es import Datastore
 from ..utils.validators import ProvinceGeogIdValidator
@@ -70,6 +72,10 @@ class SoldMedianMetricsProcessor(BaseETLProcessor):
     self.BELOW_ASK_PERC_ROUND_DIGITS = 2
 
     self.LOAD_SUCCESS_THRESHOLD = 0.5
+
+    # Top-level date-only field ("YYYY-MM-DD") on mkt_trends docs: when sold metrics last took up a new IMS
+    # import. Stamped on this province's docs only while _meta.new_ims_just_imported is True (see load()).
+    self.SOLD_METRICS_LAST_UPDATED_FIELD = 'sold_metrics_last_updated'
 
     self.BATCH_SIZE_MONTHS = 12   # this is the batch size (in # of months) for the time series computation
 
@@ -530,10 +536,86 @@ class SoldMedianMetricsProcessor(BaseETLProcessor):
 
       self.datastore.summarize_update_failures(failed)
     else:
+      # Non-blocking: never raises; failures are logged + emailed (see method docstring).
+      self._stamp_sold_metrics_last_updated_if_new_ims()
       self._mark_success('load')
 
     return success, failed
-  
+
+  def _stamp_sold_metrics_last_updated_if_new_ims(self):
+    """
+    If the IMS import workflow has flagged a new import (_meta.new_ims_just_imported is True), set
+    `sold_metrics_last_updated` = run date on every mkt_trends doc of THIS province that carries sold metrics.
+    Never touches the flag; it is reset once after all provinces have run (scripts/reset_ims_import_flag.py).
+
+    NON-BLOCKING by design: the date is secondary to the sold metrics, so any error here (reading the flag
+    or stamping) is logged at ERROR and emailed via send_sold_metrics_stamp_failure_alert(), but never
+    raised - load still succeeds and the remaining provinces still run. Fix by patching the date manually.
+    """
+    try:
+      self._stamp_sold_metrics_last_updated()
+    except Exception as e:
+      self.logger.error(f"Failed to stamp {self.SOLD_METRICS_LAST_UPDATED_FIELD} for {self.prov_code} "
+                        f"(non-blocking, load continues): {e}", exc_info=True)
+      send_sold_metrics_stamp_failure_alert(self.job_id, self.prov_code, str(e))
+
+  def _stamp_sold_metrics_last_updated(self):
+    """
+    Raising implementation of _stamp_sold_metrics_last_updated_if_new_ims().
+    Docs are identified by the same composite ids this processor writes ({geog_id}_{propertyType|ALL}),
+    taken from this province's full 5-year price series in cache (saved by transform(); available on reruns).
+    """
+    if not self.datastore.is_new_ims_just_imported():
+      self.logger.info("_meta.new_ims_just_imported is not True; not stamping sold_metrics_last_updated.")
+      return
+
+    run_date = self.get_current_datetime().date().isoformat()
+    price_series = self.cache.get(f'{self.cache_prefix}{self.prov_code.lower()}_five_years_price_series')
+    if price_series is None or price_series.empty:
+      self.logger.warning(f"No cached 5-year price series for {self.prov_code}; nothing to stamp.")
+      return
+
+    field = self.SOLD_METRICS_LAST_UPDATED_FIELD
+    index_name = self.datastore.mkt_trends_index_name
+
+    def generate_actions():
+      for geog_id, property_type in price_series[['geog_id', 'propertyType']].itertuples(index=False):
+        property_type_id = "ALL" if property_type is None or pd.isna(property_type) else property_type
+        yield {
+          "_op_type": "update",
+          "_index": index_name,
+          "_id": f"{geog_id}_{property_type_id}",
+          "retry_on_conflict": 3,       # same value every attempt, so re-applying on a conflict is safe
+          "doc": {field: run_date}
+        }
+
+    # Partial-doc updates in small bulk chunks: idempotent, so client-side retries are harmless.
+    success, failed = bulk(self.datastore.es, generate_actions(), raise_on_error=False, raise_on_exception=False)
+
+    # `error` is a dict for per-doc failures but a plain string when a whole chunk failed at transport level.
+    def error_type(failure):
+      error = failure.get('update', {}).get('error')
+      return error.get('type', 'unknown') if isinstance(error, dict) else 'transport_error'
+
+    # A doc that doesn't exist has nothing to stamp (never upsert a doc holding only this field).
+    missing_count = 0
+    other_reasons = Counter()
+    for f in failed:
+      reason = error_type(f)
+      if reason == 'document_missing_exception':
+        missing_count += 1
+      else:
+        other_reasons[reason] += 1
+
+    if missing_count:
+      self.logger.warning(f"{missing_count} docs not found while stamping {field}; skipped.")
+    if other_reasons:
+      n = sum(other_reasons.values())
+      raise RuntimeError(f"Failed to stamp {field}={run_date} on {n} of {success + len(failed)} docs "
+                         f"for {self.prov_code}: {dict(other_reasons)}")
+
+    self.logger.info(f"Stamped {field}={run_date} on {success} docs for {self.prov_code}.")
+
 
   def cleanup(self, remove_es_metrics=False):
     super().cleanup()

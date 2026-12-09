@@ -47,6 +47,17 @@ Before any market-trends backing-index migration:
 2. Keep all ETL and copy operations pointed at `rlp_mkt_trends_current`.
 3. Update `docs/ES_ADMIN.md` and `.claude/skills/realestate-es-query/references/mkt_trends_schema.md` to identify
    the new backing index.
+4. Copy the old backing index's mapping `_meta` (currently `new_ims_just_imported`) onto the new index — reindex
+   does not carry mappings or `_meta`.
+
+## `sold_metrics_last_updated` / `_meta.new_ims_just_imported` — Keep Stamping Non-Blocking
+
+Every mkt_trends doc has a date-only `sold_metrics_last_updated`, stamped per province by
+`SoldMedianMetricsProcessor.load()` only while the index mapping's `_meta.new_ims_just_imported` is `true` (set by
+the external IMS import workflow, reset by `scripts/reset_ims_import_flag.py` after the province loop). The stamp is
+**deliberately non-blocking** — failures are logged + emailed, never raised — because all 13 provinces share one
+run CSV and a failed load halts the rest of the loop. Don't make it raise. Protocol, permissions, manual fixes:
+**[docs/ES_ADMIN.md](docs/ES_ADMIN.md)**.
 
 ## Common Development Commands
 

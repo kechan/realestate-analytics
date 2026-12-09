@@ -107,6 +107,11 @@ All ETL processors inherit from `BaseETLProcessor` (abstract base class) which i
    - ON: full comparable solds processing. All other provinces: runs for side-effect only (caches current active listings); sold data is not queried for non-ON provinces.
    - If zero sold listings returned for ON → upstream archive feed problem, not a code issue.
 2. **SoldMedianMetricsProcessor**: Calculate 5-year trends (median price, DOM, over/under ask)
+   - **`sold_metrics_last_updated`**: when the mkt_trends index mapping's `_meta.new_ims_just_imported` is `true`
+     (set by the external IMS import workflow after a successful import), `load()` stamps this top-level date-only
+     field (run date) on the province's own docs. Non-blocking: failures are logged + emailed, never fail the load.
+     `scripts/reset_ims_import_flag.py` resets the flag after the province loop in `run_all_etl.sh`.
+     Details: [ES_ADMIN.md](ES_ADMIN.md).
 3. **LastMthMetricsProcessor**: Monthly metrics with end-of-month special processing
 4. **CurrentMthMetricsProcessor**: Real-time current month metrics (all provinces, no province filtering)
 5. **AbsorptionRateProcessor**: Calculate market absorption rates and months of inventory

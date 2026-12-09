@@ -115,3 +115,75 @@ curl -s -H "Authorization: ApiKey $RLP_LISTING_ES_API_KEY" "https://esp.royallep
 ```
 
 **Key terms:** dynamic mapping, nested vs object type, put_mapping, index-creation-only schema application
+
+## `sold_metrics_last_updated` + `_meta.new_ims_just_imported` (IMS import handshake)
+
+**What:** every `rlp_mkt_trends_current` doc carries a top-level, date-only field `sold_metrics_last_updated`
+(`{"type": "date", "format": "yyyy-MM-dd"}`, next to `last_updated`) = the date the sold metrics last took up a new
+IMS CSV import. `last_updated` changes on every ETL write, so it can't answer that question.
+
+**Protocol** — driven by one boolean in the index mapping's `_meta` (index-level app metadata: not a field,
+ignored by ES, a sibling of `properties`):
+
+1. **IMS import workflow** (owned outside this repo): after a *fully successful* import, sets
+   `_meta.new_ims_just_imported = true`.
+2. **`SoldMedianMetricsProcessor.load()`** (once per province): if the flag is `true`, stamps
+   `sold_metrics_last_updated = <run date, UTC>` on **that province's own docs only** (ids from its cached
+   5-year price series). Never touches the flag. **Non-blocking:** any error is logged at ERROR and emailed
+   (`send_sold_metrics_stamp_failure_alert`) but never fails the load.
+3. **`scripts/reset_ims_import_flag.py`** — runs once, unconditionally, right after the historic-metrics province
+   loop in `scripts/run_all_etl.sh`: if the flag is `true`, sets it to `false` (otherwise writes nothing). On error it
+   emails (`send_etl_error_alert`) and exits 1 — the flag then stays `true`, so rerun it.
+
+A missing `_meta` or missing key means `false`. Only a JSON boolean `true` triggers stamping (not `"true"`).
+`MKT_TRENDS_INDEX_MAPPING` declares the field but deliberately has **no** `_meta`: `_meta` holds runtime state,
+not a declaration, and a fresh index without it behaves as `false`.
+
+**Applied 2026-12-08** (local + PROD; UAT not done): `put_mapping` below, then a one-off backfill setting
+`sold_metrics_last_updated = 2026-12-03` on every doc (PROD: 47,655 docs). Docs created later by other processors
+(e.g. listing-only geogs) won't have the field until a flagged night stamps them — accepted.
+
+**Admin op used** (permanent field mapping — ask before PROD; first confirm the alias resolves to one backing
+index with the snippet in the section above, and check any existing `_meta`, since `PUT _mapping` replaces `_meta`
+as a whole):
+
+```bash
+. ~/.rlp_es_env && curl -s -X PUT -H "Authorization: ApiKey $RLP_LISTING_ES_API_KEY" -H "Content-Type: application/json" \
+  "https://esp.royallepage.ca:443/rlp_mkt_trends_current/_mapping" \
+  -d '{"_meta": {"new_ims_just_imported": false},
+       "properties": {"sold_metrics_last_updated": {"type": "date", "format": "yyyy-MM-dd"}}}'
+```
+
+**Inspect the flag and field mapping:**
+
+```bash
+. ~/.rlp_es_env && curl -s -H "Authorization: ApiKey $RLP_LISTING_ES_API_KEY" \
+  "https://esp.royallepage.ca:443/rlp_mkt_trends_current/_mapping?filter_path=*.mappings._meta,*.mappings.properties.sold_metrics_last_updated&pretty"
+```
+
+**Set / reset the flag from Python** (read-merge-write; keeps any other `_meta` keys):
+
+```python
+ds.set_mkt_trends_meta_key(Datastore.NEW_IMS_JUST_IMPORTED_KEY, True)   # IMS import workflow
+ds.is_new_ims_just_imported()                                           # -> bool
+```
+
+**Permissions:** reading `_meta` needs `view_index_metadata`; writing it needs `manage` on the index (the plain
+`read`/`write` privileges are not enough). Verified 2026-12-08 that PROD's `RLP_LISTING_ES_API_KEY` has both.
+The IMS import workflow's key needs `manage` + `view_index_metadata` too.
+
+**Manual fix after a stamp-failure alert** (one province's docs missed the date): set the flag back to `true` and
+rerun that province's ETL job (the stamp runs in `load()`), then run `scripts/reset_ims_import_flag.py`.
+Note the stamp uses that rerun's date.
+
+**Reindex caveat:** `_meta` lives on the backing index (`rlp_mkt_trends_1`), not the alias. A migration to
+`rlp_mkt_trends_2` must copy `_meta` over explicitly (`reindex` does not copy mappings or `_meta`).
+
+**Lesson from the PROD backfill (`update_by_query` over the `esp.royallepage.ca` gateway):** a long synchronous
+`update_by_query` outlived the gateway connection; the client's automatic retry re-submitted it while the first
+task was still running server-side, and the retry aborted on version conflicts (the first task completed fine).
+For any future long `update_by_query`/`delete_by_query` on PROD: submit with `wait_for_completion=false`, poll
+`GET _tasks/<task_id>`, and disable client retries (`max_retries=0`) so the request can't be duplicated.
+Check `GET _tasks?actions=*byquery` before rerunning anything.
+
+**Key terms:** index `_meta`, handshake flag, read-merge-write, non-blocking stamp, update_by_query task

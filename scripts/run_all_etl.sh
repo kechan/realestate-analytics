@@ -33,6 +33,11 @@ for PROV in ON BC AB SK MB QC NB NS PE NL YT NT NU; do
     --prov_code $PROV
 done
 
+# Reset _meta.new_ims_just_imported (set True by the IMS import workflow) now that every province has had its
+# chance to stamp sold_metrics_last_updated. Unconditional - not gated on province success.
+echo "=== Reset IMS import flag ==="
+$PYTHON_PATH $SCRIPT_PATH/reset_ims_import_flag.py --config $CONFIG_PATH/prod_config.yaml
+
 # $PYTHON_PATH $SCRIPT_PATH/run_last_mth_metrics.py --config $CONFIG_PATH/prod_config.yaml --sim_failure_at_pre_transform
 # $PYTHON_PATH $SCRIPT_PATH/run_last_mth_metrics.py --config $CONFIG_PATH/uat_config.yaml
 
