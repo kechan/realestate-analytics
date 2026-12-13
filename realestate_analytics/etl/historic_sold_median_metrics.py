@@ -40,12 +40,14 @@ class SoldMedianMetricsProcessor(BaseETLProcessor):
     self.final_over_ask_series = None
     self.final_below_ask_series = None
     self.final_sold_listing_count_series = None
+    self.final_median_sold_minus_ask_series = None
 
     self.diff_price_series = None
     self.diff_dom_series = None
     self.diff_over_ask_series = None
     self.diff_below_ask_series = None
     self.diff_sold_listing_count_series = None
+    self.diff_median_sold_minus_ask_series = None
 
     self.sold_listing_selects = [
       'mls',
@@ -210,6 +212,8 @@ class SoldMedianMetricsProcessor(BaseETLProcessor):
       self.diff_over_ask_series = self.cache.get(f"{self.cache_prefix}{self.job_id}_diff_over_ask_series")
       self.diff_below_ask_series = self.cache.get(f"{self.cache_prefix}{self.job_id}_diff_below_ask_series")
       self.diff_sold_listing_count_series = self.cache.get(f"{self.cache_prefix}{self.job_id}_diff_sold_listing_count_series")
+      # May be None on the first run after this field was added; update_mkt_trends_ts_index guards against None.
+      self.diff_median_sold_minus_ask_series = self.cache.get(f"{self.cache_prefix}{self.job_id}_diff_median_sold_minus_ask_series")
 
       if self.ENABLE_QUARTERLY_METRICS:
         self.diff_quarterly_price_series = self.cache.get(f"{self.cache_prefix}{self.job_id}_diff_quarterly_price_series")
@@ -252,6 +256,18 @@ class SoldMedianMetricsProcessor(BaseETLProcessor):
         self.diff_below_ask_series = self._get_delta_dataframe(self.final_below_ask_series, prev_below_ask_series)
         self.diff_sold_listing_count_series = self._get_delta_dataframe(self.final_sold_listing_count_series, prev_sold_listing_count_series)
 
+      # Independent delta block for median_sold_minus_ask. Separate from the all-or-nothing
+      # guard above so the first run after this field was added publishes a full 5-year backfill
+      # for this one series while existing series keep their normal small delta path.
+      prev_median_sold_minus_ask_series = self.cache.get(f'{prov_prefix}five_years_median_sold_minus_ask_series')
+      if prev_median_sold_minus_ask_series is None:
+        self.logger.info("No previous median_sold_minus_ask series found. Keeping entire currently computed series.")
+        self.diff_median_sold_minus_ask_series = self.final_median_sold_minus_ask_series
+      else:
+        self.logger.info("Previous median_sold_minus_ask series found. Computing update delta.")
+        self.diff_median_sold_minus_ask_series = self._get_delta_dataframe(
+          self.final_median_sold_minus_ask_series, prev_median_sold_minus_ask_series)
+
       if self.ENABLE_QUARTERLY_METRICS:
         prev_quarterly_price_series = self.cache.get(f'{prov_prefix}five_years_quarterly_price_series')
         prev_quarterly_dom_series = self.cache.get(f'{prov_prefix}five_years_quarterly_dom_series')
@@ -279,7 +295,8 @@ class SoldMedianMetricsProcessor(BaseETLProcessor):
                          f'{len(self.diff_dom_series)} DOM time series, and '
                          f'{len(self.diff_over_ask_series)} over-ask percentage time series, and '
                          f'{len(self.diff_below_ask_series)} below-ask percentage time series, and '
-                         f'{len(self.diff_sold_listing_count_series)} listing count time series.'
+                         f'{len(self.diff_sold_listing_count_series)} listing count time series, and '
+                         f'{len(self.diff_median_sold_minus_ask_series)} median sold-minus-ask time series.'
                          )
       if self.ENABLE_QUARTERLY_METRICS:
         self.logger.info(f'Prepared to update {len(self.diff_quarterly_price_series)} quarterly price time series, '
@@ -296,6 +313,7 @@ class SoldMedianMetricsProcessor(BaseETLProcessor):
       self.cache.set(f'{prov_prefix}five_years_over_ask_series', self.final_over_ask_series)
       self.cache.set(f'{prov_prefix}five_years_below_ask_series', self.final_below_ask_series)
       self.cache.set(f'{prov_prefix}five_years_sold_listing_count_series', self.final_sold_listing_count_series)
+      self.cache.set(f'{prov_prefix}five_years_median_sold_minus_ask_series', self.final_median_sold_minus_ask_series)
 
       if self.ENABLE_QUARTERLY_METRICS:
         self.cache.set(f'{prov_prefix}five_years_quarterly_price_series', self.final_quarterly_price_series)
@@ -310,12 +328,14 @@ class SoldMedianMetricsProcessor(BaseETLProcessor):
       self.diff_over_ask_series.reset_index(drop=True, inplace=True)
       self.diff_below_ask_series.reset_index(drop=True, inplace=True)
       self.diff_sold_listing_count_series.reset_index(drop=True, inplace=True)
+      self.diff_median_sold_minus_ask_series.reset_index(drop=True, inplace=True)
 
       self.cache.set(f"{self.cache_prefix}{self.job_id}_diff_price_series", self.diff_price_series)
       self.cache.set(f"{self.cache_prefix}{self.job_id}_diff_dom_series", self.diff_dom_series)
       self.cache.set(f"{self.cache_prefix}{self.job_id}_diff_over_ask_series", self.diff_over_ask_series)
       self.cache.set(f"{self.cache_prefix}{self.job_id}_diff_below_ask_series", self.diff_below_ask_series)
       self.cache.set(f"{self.cache_prefix}{self.job_id}_diff_sold_listing_count_series", self.diff_sold_listing_count_series)
+      self.cache.set(f"{self.cache_prefix}{self.job_id}_diff_median_sold_minus_ask_series", self.diff_median_sold_minus_ask_series)
 
       if self.ENABLE_QUARTERLY_METRICS:
         self.diff_quarterly_price_series.reset_index(drop=True, inplace=True)
@@ -385,6 +405,10 @@ class SoldMedianMetricsProcessor(BaseETLProcessor):
     expanded_df['sold_over_ask'] = expanded_df['soldPrice'] > expanded_df['price']
     expanded_df['sold_below_ask'] = expanded_df['soldPrice'] < expanded_df['price']
 
+    # Signed dollar gap sold - ask, per listing. NaN propagates (NaN - x = NaN), so
+    # pandas' default skipna=True median excludes any listing with a missing price.
+    expanded_df['sold_minus_ask'] = expanded_df['soldPrice'] - expanded_df['price']
+
     # Step 5: Drop the now unnecessary 'guid' column
     expanded_df = expanded_df.drop(columns=['guid'])
 
@@ -400,6 +424,7 @@ class SoldMedianMetricsProcessor(BaseETLProcessor):
       'daysOnMarket': 'median',
       'sold_over_ask': lambda x: (x.sum() / len(x)) * 100,
       'sold_below_ask': lambda x: (x.sum() / len(x)) * 100,
+      'sold_minus_ask': 'median',
       '_id': 'count'
     }).reset_index()
 
@@ -410,31 +435,40 @@ class SoldMedianMetricsProcessor(BaseETLProcessor):
       'daysOnMarket': 'median',
       'sold_over_ask': lambda x: (x.sum() / len(x)) * 100,
       'sold_below_ask': lambda x: (x.sum() / len(x)) * 100,
+      'sold_minus_ask': 'median',
       '_id': 'count'
     }).reset_index()
     metrics_all['propertyType'] = None
 
     metrics_combined = pd.concat([metrics, metrics_all], ignore_index=True)
-    
+
+    # Round the signed median dollar gap to whole dollars at compute time, so cached
+    # final/diff series and the ES docs all carry the same integer-valued floats.
+    metrics_combined['sold_minus_ask'] = metrics_combined['sold_minus_ask'].round(0)
+
     # Pivot the data to create time series
-    price_series = metrics_combined.pivot(index=['geog_id', 'propertyType'], 
-                                          columns='lastTransition', 
+    price_series = metrics_combined.pivot(index=['geog_id', 'propertyType'],
+                                          columns='lastTransition',
                                           values='soldPrice')
-    dom_series = metrics_combined.pivot(index=['geog_id', 'propertyType'], 
-                                        columns='lastTransition', 
+    dom_series = metrics_combined.pivot(index=['geog_id', 'propertyType'],
+                                        columns='lastTransition',
                                         values='daysOnMarket')
-    over_ask_series = metrics_combined.pivot(index=['geog_id', 'propertyType'], 
-                                              columns='lastTransition', 
+    over_ask_series = metrics_combined.pivot(index=['geog_id', 'propertyType'],
+                                              columns='lastTransition',
                                               values='sold_over_ask')
     below_ask_series = metrics_combined.pivot(index=['geog_id', 'propertyType'],
                                               columns='lastTransition',
                                               values='sold_below_ask')
     sold_listing_count_series = metrics_combined.pivot(index=['geog_id', 'propertyType'],
                                                   columns='lastTransition',
-                                                  values='_id')                                              
+                                                  values='_id')
+    median_sold_minus_ask_series = metrics_combined.pivot(index=['geog_id', 'propertyType'],
+                                                  columns='lastTransition',
+                                                  values='sold_minus_ask')
 
     # Rename columns to YYYY-MM format
-    for series in [price_series, dom_series, over_ask_series, below_ask_series, sold_listing_count_series]:
+    for series in [price_series, dom_series, over_ask_series, below_ask_series,
+                   sold_listing_count_series, median_sold_minus_ask_series]:
       series.columns = series.columns.strftime('%Y-%m')
 
       # Remove the 'lastTransition' label from the column index
@@ -447,7 +481,8 @@ class SoldMedianMetricsProcessor(BaseETLProcessor):
       # Replace NaN with None in the propertyType
       series['propertyType'] = series['propertyType'].where(series['propertyType'].notna(), None)
 
-    return price_series, dom_series, over_ask_series, below_ask_series, sold_listing_count_series
+    return (price_series, dom_series, over_ask_series, below_ask_series,
+            sold_listing_count_series, median_sold_minus_ask_series)
 
   def compute_quarterly_metrics(self, df):
     """
@@ -626,6 +661,7 @@ class SoldMedianMetricsProcessor(BaseETLProcessor):
                   f'{self.prov_code.lower()}_five_years_over_ask_series',
                   f'{self.prov_code.lower()}_five_years_below_ask_series',
                   f'{self.prov_code.lower()}_five_years_sold_listing_count_series',
+                  f'{self.prov_code.lower()}_five_years_median_sold_minus_ask_series',
                   f'{self.prov_code.lower()}_five_years_quarterly_dom_series',
                   f'{self.prov_code.lower()}_five_years_quarterly_price_series',
                   f'{self.prov_code.lower()}_five_years_quarterly_over_ask_series',
@@ -649,12 +685,14 @@ class SoldMedianMetricsProcessor(BaseETLProcessor):
     self.final_over_ask_series = None
     self.final_below_ask_series = None
     self.final_sold_listing_count_series = None
+    self.final_median_sold_minus_ask_series = None
 
     self.diff_price_series = None
     self.diff_dom_series = None
     self.diff_over_ask_series = None
     self.diff_below_ask_series = None
     self.diff_sold_listing_count_series = None
+    self.diff_median_sold_minus_ask_series = None
 
     self.final_quarterly_price_series = None
     self.final_quarterly_dom_series = None
@@ -702,6 +740,7 @@ class SoldMedianMetricsProcessor(BaseETLProcessor):
     all_over_ask_series = []
     all_below_ask_series = []
     all_sold_listing_count_series = []
+    all_median_sold_minus_ask_series = []
 
     # Convert current_date to a pandas.Timestamp
     current_date_ts = pd.Timestamp(current_date)
@@ -717,6 +756,7 @@ class SoldMedianMetricsProcessor(BaseETLProcessor):
       self.final_over_ask_series = pd.DataFrame(columns=empty_cols)
       self.final_below_ask_series = pd.DataFrame(columns=empty_cols)
       self.final_sold_listing_count_series = pd.DataFrame(columns=empty_cols)
+      self.final_median_sold_minus_ask_series = pd.DataFrame(columns=empty_cols)
       return
 
     while start_date < current_date_ts:
@@ -726,13 +766,15 @@ class SoldMedianMetricsProcessor(BaseETLProcessor):
       batch_df = self._get_batch(start_date, end_date)
       expanded_batch_df = self._expand_batch(batch_df)
 
-      price_series, dom_series, over_ask_series, below_ask_series, sold_listing_count_series = self.compute_metrics(expanded_batch_df)
+      (price_series, dom_series, over_ask_series, below_ask_series,
+       sold_listing_count_series, median_sold_minus_ask_series) = self.compute_metrics(expanded_batch_df)
 
       all_price_series.append(price_series)
       all_dom_series.append(dom_series)
       all_over_ask_series.append(over_ask_series)
       all_below_ask_series.append(below_ask_series)
       all_sold_listing_count_series.append(sold_listing_count_series)
+      all_median_sold_minus_ask_series.append(median_sold_minus_ask_series)
 
       start_date = end_date
 
@@ -742,6 +784,7 @@ class SoldMedianMetricsProcessor(BaseETLProcessor):
     self.final_over_ask_series = self._merge_series(all_over_ask_series)
     self.final_below_ask_series = self._merge_series(all_below_ask_series)
     self.final_sold_listing_count_series = self._merge_series(all_sold_listing_count_series)
+    self.final_median_sold_minus_ask_series = self._merge_series(all_median_sold_minus_ask_series)
 
     # Add 'geo_level' column to each final series
     def _extract_geo_level(geog_id):
@@ -749,12 +792,13 @@ class SoldMedianMetricsProcessor(BaseETLProcessor):
       if match:
           return int(match.group(1))
       return None  # or handle unexpected patterns as needed
-    
+
     self.final_price_series['geo_level'] = self.final_price_series['geog_id'].apply(_extract_geo_level)
     self.final_dom_series['geo_level'] = self.final_dom_series['geog_id'].apply(_extract_geo_level)
     self.final_over_ask_series['geo_level'] = self.final_over_ask_series['geog_id'].apply(_extract_geo_level)
     self.final_below_ask_series['geo_level'] = self.final_below_ask_series['geog_id'].apply(_extract_geo_level)
     self.final_sold_listing_count_series['geo_level'] = self.final_sold_listing_count_series['geog_id'].apply(_extract_geo_level)
+    self.final_median_sold_minus_ask_series['geo_level'] = self.final_median_sold_minus_ask_series['geog_id'].apply(_extract_geo_level)
 
 
   def compute_5_year_quarterly_metrics(self):
@@ -1156,6 +1200,59 @@ class SoldMedianMetricsProcessor(BaseETLProcessor):
           }
         }
 
+      # Process median sold-minus-ask series. Guarded against None in case the transform
+      # resume branch loaded a pre-upgrade checkpoint that predates this field.
+      if self.diff_median_sold_minus_ask_series is not None:
+        for _, row in self.diff_median_sold_minus_ask_series.iterrows():
+          new_metrics = {
+            "median_sold_minus_ask": []
+          }
+
+          for col in self.diff_median_sold_minus_ask_series.columns:
+            if col.startswith('20'):
+              month = col
+              value = row[col]
+              if pd.notna(value):
+                new_metrics["median_sold_minus_ask"].append({
+                  "month": month,
+                  "value": float(value)
+                })
+
+          property_type_id = "ALL" if row['propertyType'] is None else row['propertyType']
+          composite_id = f"{row['geog_id']}_{property_type_id}"
+
+          yield {
+            "_op_type": "update",
+            "_index": self.datastore.mkt_trends_index_name,
+            "_id": composite_id,
+            "script": {
+              "source": """
+              if (ctx._source.metrics == null) {
+                ctx._source.metrics = new HashMap();
+              }
+              ctx._source.metrics.median_sold_minus_ask = params.new_metrics.median_sold_minus_ask;
+              ctx._source.geog_id = params.geog_id;
+              ctx._source.propertyType = params.propertyType;
+              ctx._source.geo_level = params.geo_level;
+              ctx._source.last_updated = params.last_updated;
+              """,
+              "params": {
+                "new_metrics": new_metrics,
+                "geog_id": row['geog_id'],
+                "propertyType": property_type_id,
+                "geo_level": int(row['geo_level']),
+                "last_updated": self.get_current_datetime().isoformat()
+              }
+            },
+            "upsert": {
+              "geog_id": row['geog_id'],
+              "propertyType": property_type_id,
+              "geo_level": int(row['geo_level']),
+              "metrics": new_metrics,
+              "last_updated": self.get_current_datetime().isoformat()
+            }
+          }
+
       if self.ENABLE_QUARTERLY_METRICS:
         # Process quarterly price series
         for _, row in self.diff_quarterly_price_series.iterrows():
@@ -1461,6 +1558,7 @@ class SoldMedianMetricsProcessor(BaseETLProcessor):
                 ctx._source.metrics.remove('over_ask_percentage');
                 ctx._source.metrics.remove('below_ask_percentage');
                 ctx._source.metrics.remove('sold_listing_count');
+                ctx._source.metrics.remove('median_sold_minus_ask');
                 ctx._source.metrics.remove('quarterly_median_sold_price');
                 ctx._source.metrics.remove('quarterly_median_dom');
                 ctx._source.metrics.remove('quarterly_over_ask_percentage');
@@ -1575,6 +1673,7 @@ class SoldMedianMetricsProcessor(BaseETLProcessor):
     self.cache.delete(f"{self.cache_prefix}{self.job_id}_diff_over_ask_series")
     self.cache.delete(f"{self.cache_prefix}{self.job_id}_diff_below_ask_series")
     self.cache.delete(f"{self.cache_prefix}{self.job_id}_diff_sold_listing_count_series")
+    self.cache.delete(f"{self.cache_prefix}{self.job_id}_diff_median_sold_minus_ask_series")
 
     if self.ENABLE_QUARTERLY_METRICS:
       self.cache.delete(f"{self.cache_prefix}{self.job_id}_diff_quarterly_price_series")

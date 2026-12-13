@@ -19,24 +19,27 @@ class TestMedianSoldPriceAndDOM(unittest.TestCase):
     # Set up the cache and load data
     _ = load_dotenv(find_dotenv())
     cache_dir = Path(os.getenv('ANALYTICS_CACHE_DIR'))
-    es_host = os.getenv('UAT_ES_HOST')
-    es_port = int(os.getenv('UAT_ES_PORT'))
+    es_host = os.getenv('LOCAL_ES_HOST', 'localhost')
+    es_port = int(os.getenv('LOCAL_ES_PORT', '9200'))
 
     cls.cache = FileBasedCache(cache_dir=cache_dir)
     cls.datastore = Datastore(host=es_host, port=es_port)
     if not cls.datastore.ping():
-      raise AssertionError(f"Unable to connect to Elasticsearch at {es_host}:{es_port}. All tests will fail.")      
-        
+      raise AssertionError(f"Unable to connect to Elasticsearch at {es_host}:{es_port}. All tests will fail.")
+
     # Create a temporary processor to get the cache prefix
     temp_processor = SoldMedianMetricsProcessor('unittest', cls.datastore)
     cls.cache_prefix = temp_processor.cache_prefix
-    
+    # Cache keys include the lowercase province; tests are ON-scoped.
+    prov = 'on_'
+
     # Load the sold listings data and results from cache
-    cls.sold_listings_df = cls.cache.get(f'{cls.cache_prefix}five_years_sold_listing')
-    cls.price_series_df = cls.cache.get(f'{cls.cache_prefix}five_years_price_series')
-    cls.dom_series_df = cls.cache.get(f'{cls.cache_prefix}five_years_dom_series')
-    cls.over_ask_series_df = cls.cache.get(f'{cls.cache_prefix}five_years_over_ask_series')
-    cls.below_ask_series_df = cls.cache.get(f'{cls.cache_prefix}five_years_below_ask_series')
+    cls.sold_listings_df = cls.cache.get(f'{cls.cache_prefix}{prov}five_years_sold_listing')
+    cls.price_series_df = cls.cache.get(f'{cls.cache_prefix}{prov}five_years_price_series')
+    cls.dom_series_df = cls.cache.get(f'{cls.cache_prefix}{prov}five_years_dom_series')
+    cls.over_ask_series_df = cls.cache.get(f'{cls.cache_prefix}{prov}five_years_over_ask_series')
+    cls.below_ask_series_df = cls.cache.get(f'{cls.cache_prefix}{prov}five_years_below_ask_series')
+    cls.median_sold_minus_ask_series_df = cls.cache.get(f'{cls.cache_prefix}{prov}five_years_median_sold_minus_ask_series')
     
     # Ensure lastTransition is datetime
     cls.sold_listings_df['lastTransition'] = pd.to_datetime(cls.sold_listings_df['lastTransition'])
@@ -105,6 +108,9 @@ class TestMedianSoldPriceAndDOM(unittest.TestCase):
       independent_median_dom = filtered_df['daysOnMarket'].median()
       independent_over_ask_percentage = (filtered_df['soldPrice'] > filtered_df['price']).mean() * 100
       independent_below_ask_percentage = (filtered_df['soldPrice'] < filtered_df['price']).mean() * 100
+      # Independent recompute. Median propagates NaN on a per-row basis (either price NaN → row drops).
+      indep_gap = (filtered_df['soldPrice'] - filtered_df['price']).median()
+      independent_median_sold_minus_ask = round(indep_gap) if pd.notna(indep_gap) else indep_gap
 
       precomputed_median_price = self.price_series_df[
         (self.price_series_df['geog_id'] == geog_id) &
@@ -123,16 +129,22 @@ class TestMedianSoldPriceAndDOM(unittest.TestCase):
             # (self.over_ask_series_df['propertyType'] == property_type)
             (self.over_ask_series_df['propertyType'].isna() if property_type is None else self.over_ask_series_df['propertyType'] == property_type)
         ][random_month].iloc[0]
-      
+
       precomputed_below_ask_percentage = self.below_ask_series_df[
           (self.below_ask_series_df['geog_id'] == geog_id) &
           (self.below_ask_series_df['propertyType'].isna() if property_type is None else self.below_ask_series_df['propertyType'] == property_type)
+        ][random_month].iloc[0]
+
+      precomputed_median_sold_minus_ask = self.median_sold_minus_ask_series_df[
+          (self.median_sold_minus_ask_series_df['geog_id'] == geog_id) &
+          (self.median_sold_minus_ask_series_df['propertyType'].isna() if property_type is None else self.median_sold_minus_ask_series_df['propertyType'] == property_type)
         ][random_month].iloc[0]
 
       print(f"Independent median price: {independent_median_price}, Precomputed median price: {precomputed_median_price}")
       print(f"Independent median DOM: {independent_median_dom}, Precomputed median DOM: {precomputed_median_dom}")
       print(f"Independent over ask %: {independent_over_ask_percentage}, Precomputed over ask %: {precomputed_over_ask_percentage}")
       print(f"Independent below ask %: {independent_below_ask_percentage}, Precomputed below ask %: {precomputed_below_ask_percentage}")
+      print(f"Independent median sold-minus-ask: {independent_median_sold_minus_ask}, Precomputed: {precomputed_median_sold_minus_ask}")
 
 
       # Check if both are NaN or if they're almost equal
@@ -147,7 +159,7 @@ class TestMedianSoldPriceAndDOM(unittest.TestCase):
       else:
         self.assertAlmostEqual(independent_median_dom, precomputed_median_dom, places=2,
                               msg=f"Median DOM mismatch for {geog_id}, {property_type}, {random_month}")
-        
+
       if pd.isna(independent_over_ask_percentage) and pd.isna(precomputed_over_ask_percentage):
         self.assertTrue(True, "Both independent and precomputed over ask percentages are NaN")
       else:
@@ -159,6 +171,13 @@ class TestMedianSoldPriceAndDOM(unittest.TestCase):
       else:
         self.assertAlmostEqual(independent_below_ask_percentage, precomputed_below_ask_percentage, places=2,
                                 msg=f"Below ask % mismatch for {geog_id}, {property_type}, {random_month}")
+
+      # Both the independent recompute and the precomputed series round to whole dollars, so places=0.
+      if pd.isna(independent_median_sold_minus_ask) and pd.isna(precomputed_median_sold_minus_ask):
+        self.assertTrue(True, "Both independent and precomputed median sold-minus-ask are NaN")
+      else:
+        self.assertAlmostEqual(independent_median_sold_minus_ask, precomputed_median_sold_minus_ask, places=0,
+                                msg=f"Median sold-minus-ask mismatch for {geog_id}, {property_type}, {random_month}")
 
 
   def test_random_geog_id_property_type(self):
@@ -218,6 +237,8 @@ class TestMedianSoldPriceAndDOM(unittest.TestCase):
       independent_median_dom = filtered_df['daysOnMarket'].median()
       independent_over_ask_percentage = (filtered_df['soldPrice'] > filtered_df['price']).mean() * 100
       independent_below_ask_percentage = (filtered_df['soldPrice'] < filtered_df['price']).mean() * 100
+      indep_gap = (filtered_df['soldPrice'] - filtered_df['price']).median()
+      independent_median_sold_minus_ask = round(indep_gap) if pd.notna(indep_gap) else indep_gap
 
 
       precomputed_median_price = self.price_series_df[
@@ -240,10 +261,16 @@ class TestMedianSoldPriceAndDOM(unittest.TestCase):
           (self.below_ask_series_df['propertyType'].isna())
       ][random_month].iloc[0]
 
+      precomputed_median_sold_minus_ask = self.median_sold_minus_ask_series_df[
+          (self.median_sold_minus_ask_series_df['geog_id'] == geog_id) &
+          (self.median_sold_minus_ask_series_df['propertyType'].isna())
+      ][random_month].iloc[0]
+
       print(f"Independent median price: {independent_median_price}, Precomputed median price: {precomputed_median_price}")
       print(f"Independent median DOM: {independent_median_dom}, Precomputed median DOM: {precomputed_median_dom}")
       print(f"Independent over ask %: {independent_over_ask_percentage}, Precomputed over ask %: {precomputed_over_ask_percentage}")
       print(f"Independent below ask %: {independent_below_ask_percentage}, Precomputed below ask %: {precomputed_below_ask_percentage}")
+      print(f"Independent median sold-minus-ask: {independent_median_sold_minus_ask}, Precomputed: {precomputed_median_sold_minus_ask}")
 
       # Check if both are NaN or if they're almost equal
       if pd.isna(independent_median_price) and pd.isna(precomputed_median_price):
@@ -256,19 +283,25 @@ class TestMedianSoldPriceAndDOM(unittest.TestCase):
         self.assertTrue(True, "Both independent and precomputed ALL median DOMs are NaN")
       else:
         self.assertAlmostEqual(independent_median_dom, precomputed_median_dom, places=2,
-                              msg=f"ALL median DOM mismatch for {geog_id}, month: {random_month}")    
+                              msg=f"ALL median DOM mismatch for {geog_id}, month: {random_month}")
 
       if pd.isna(independent_over_ask_percentage) and pd.isna(precomputed_over_ask_percentage):
         self.assertTrue(True, "Both independent and precomputed ALL over ask percentages are NaN")
       else:
         self.assertAlmostEqual(independent_over_ask_percentage, precomputed_over_ask_percentage, places=2,
                                 msg=f"ALL over ask % mismatch for {geog_id}, month: {random_month}")
-        
+
       if pd.isna(independent_below_ask_percentage) and pd.isna(precomputed_below_ask_percentage):
         self.assertTrue(True, "Both independent and precomputed ALL below ask percentages are NaN")
       else:
         self.assertAlmostEqual(independent_below_ask_percentage, precomputed_below_ask_percentage, places=2,
                                 msg=f"ALL below ask % mismatch for {geog_id}, month: {random_month}")
+
+      if pd.isna(independent_median_sold_minus_ask) and pd.isna(precomputed_median_sold_minus_ask):
+        self.assertTrue(True, "Both independent and precomputed ALL median sold-minus-ask are NaN")
+      else:
+        self.assertAlmostEqual(independent_median_sold_minus_ask, precomputed_median_sold_minus_ask, places=0,
+                                msg=f"ALL median sold-minus-ask mismatch for {geog_id}, month: {random_month}")
   
 
       if len(filtered_df) > 0:
@@ -339,61 +372,86 @@ class TestMedianSoldPriceAndDOM(unittest.TestCase):
         
         # Check if the document has the expected structure
         self.assertIn('metrics', es_data)
-        self.assertIn('median_price', es_data['metrics'])
+        self.assertIn('median_sold_price', es_data['metrics'])
         self.assertIn('median_dom', es_data['metrics'])
         self.assertIn('over_ask_percentage', es_data['metrics'])
         self.assertIn('below_ask_percentage', es_data['metrics'])
-        
+        self.assertIn('median_sold_minus_ask', es_data['metrics'])
+
         # Check a few random months
         date_columns = [col for col in self.price_series_df.columns if col.startswith('20')]
         random_months = random.sample(date_columns, min(3, len(date_columns)))
-        
+
         for month in random_months:
-          es_price = next((item['value'] for item in es_data['metrics']['median_price'] if item['month'] == month), None)
+          es_price = next((item['value'] for item in es_data['metrics']['median_sold_price'] if item['month'] == month), None)
           es_dom = next((item['value'] for item in es_data['metrics']['median_dom'] if item['month'] == month), None)
           es_over_ask = next((item['value'] for item in es_data['metrics']['over_ask_percentage'] if item['month'] == month), None)
           es_below_ask = next((item['value'] for item in es_data['metrics']['below_ask_percentage'] if item['month'] == month), None)
-          
+          es_sold_minus_ask = next((item['value'] for item in es_data['metrics']['median_sold_minus_ask'] if item['month'] == month), None)
+
           df_price = row[month]
           if property_type == 'ALL':
-            df_dom = self.dom_series_df[(self.dom_series_df['geog_id'] == geog_id) & 
+            df_dom = self.dom_series_df[(self.dom_series_df['geog_id'] == geog_id) &
                                         (self.dom_series_df['propertyType'].isnull())][month].iloc[0]
             df_over_ask = self.over_ask_series_df[(self.over_ask_series_df['geog_id'] == geog_id) &
                                                   (self.over_ask_series_df['propertyType'].isnull())][month].iloc[0]
             df_below_ask = self.below_ask_series_df[(self.below_ask_series_df['geog_id'] == geog_id) &
                                                     (self.below_ask_series_df['propertyType'].isnull())][month].iloc[0]
-          else:  
-            df_dom = self.dom_series_df[(self.dom_series_df['geog_id'] == geog_id) & 
+            df_sold_minus_ask = self.median_sold_minus_ask_series_df[(self.median_sold_minus_ask_series_df['geog_id'] == geog_id) &
+                                                    (self.median_sold_minus_ask_series_df['propertyType'].isnull())][month].iloc[0]
+          else:
+            df_dom = self.dom_series_df[(self.dom_series_df['geog_id'] == geog_id) &
                                         (self.dom_series_df['propertyType'] == property_type)][month].iloc[0]
             df_over_ask = self.over_ask_series_df[(self.over_ask_series_df['geog_id'] == geog_id) &
                                                   (self.over_ask_series_df['propertyType'] == property_type)][month].iloc[0]
             df_below_ask = self.below_ask_series_df[(self.below_ask_series_df['geog_id'] == geog_id) &
                                                     (self.below_ask_series_df['propertyType'] == property_type)][month].iloc[0]
-          
-          # Compare values, considering NaN as equal
+            df_sold_minus_ask = self.median_sold_minus_ask_series_df[(self.median_sold_minus_ask_series_df['geog_id'] == geog_id) &
+                                                    (self.median_sold_minus_ask_series_df['propertyType'] == property_type)][month].iloc[0]
+
+          # Compare values, considering NaN as equal. A value on only one side is a failure
+          # (e.g. a month present in the cached series but missing from the ES doc).
           if pd.isna(df_price) and es_price is None:
             self.assertTrue(True, f"Both ES and DF price are NaN/None for {doc_id}, {month}")
           elif pd.notna(df_price) and es_price is not None:
             self.assertAlmostEqual(df_price, es_price, places=2,
                                     msg=f"Price mismatch for {doc_id}, {month}")
-          
+          else:
+            self.fail(f"Price present on only one side for {doc_id}, {month}: DF={df_price}, ES={es_price}")
+
           if pd.isna(df_dom) and es_dom is None:
             self.assertTrue(True, f"Both ES and DF DOM are NaN/None for {doc_id}, {month}")
           elif pd.notna(df_dom) and es_dom is not None:
             self.assertAlmostEqual(float(df_dom), float(es_dom), places=2,
                                     msg=f"DOM mismatch for {doc_id}, {month}")
-          
+          else:
+            self.fail(f"DOM present on only one side for {doc_id}, {month}: DF={df_dom}, ES={es_dom}")
+
           if pd.isna(df_over_ask) and es_over_ask is None:
             self.assertTrue(True, f"Both ES and DF over ask % are NaN/None for {doc_id}, {month}")
           elif pd.notna(df_over_ask) and es_over_ask is not None:
             self.assertAlmostEqual(float(df_over_ask), float(es_over_ask), places=2,
                                     msg=f"Over ask % mismatch for {doc_id}, {month}")
-            
+          else:
+            self.fail(f"Over ask % present on only one side for {doc_id}, {month}: DF={df_over_ask}, ES={es_over_ask}")
+
           if pd.isna(df_below_ask) and es_below_ask is None:
             self.assertTrue(True, f"Both ES and DF below ask % are NaN/None for {doc_id}, {month}")
           elif pd.notna(df_below_ask) and es_below_ask is not None:
             self.assertAlmostEqual(float(df_below_ask), float(es_below_ask), places=2,
                                     msg=f"Below ask % mismatch for {doc_id}, {month}")
+          else:
+            self.fail(f"Below ask % present on only one side for {doc_id}, {month}: DF={df_below_ask}, ES={es_below_ask}")
+
+          # median_sold_minus_ask is rounded to whole dollars at compute time, so places=0 is appropriate.
+          if pd.isna(df_sold_minus_ask) and es_sold_minus_ask is None:
+            self.assertTrue(True, f"Both ES and DF median sold-minus-ask are NaN/None for {doc_id}, {month}")
+          elif pd.notna(df_sold_minus_ask) and es_sold_minus_ask is not None:
+            self.assertAlmostEqual(float(df_sold_minus_ask), float(es_sold_minus_ask), places=0,
+                                    msg=f"Median sold-minus-ask mismatch for {doc_id}, {month}")
+          else:
+            self.fail(f"Median sold-minus-ask present on only one side for {doc_id}, {month}: "
+                      f"DF={df_sold_minus_ask}, ES={es_sold_minus_ask}")
       
         print(f"Successfully verified data for {doc_id}")
       except Exception as e:

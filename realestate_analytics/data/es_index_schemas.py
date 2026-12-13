@@ -13,6 +13,13 @@ MKT_TRENDS_INDEX_MAPPING = {
               "value": {"type": "float"}
             }
           },
+          "median_sold_minus_ask": {
+            "type": "nested",
+            "properties": {
+              "month": {"type": "date", "format": "yyyy-MM"},
+              "value": {"type": "float"}
+            }
+          },
           "median_dom": {
             "type": "nested",
             "properties": {
