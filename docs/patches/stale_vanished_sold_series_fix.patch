@@ -1,0 +1,624 @@
+diff --git a/realestate_analytics/etl/historic_sold_median_metrics.py b/realestate_analytics/etl/historic_sold_median_metrics.py
+index dc1f8a7..54afb49 100644
+--- a/realestate_analytics/etl/historic_sold_median_metrics.py
++++ b/realestate_analytics/etl/historic_sold_median_metrics.py
+@@ -99,6 +99,19 @@ class SoldMedianMetricsProcessor(BaseETLProcessor):
+     self.diff_quarterly_below_ask_series = None
+     self.diff_quarterly_sold_listing_count_series = None
+ 
++    # Series (geog_id, propertyType, metric) that had data in the previous run's cached series but have none in
++    # this run's computation (e.g. listings reclassified to another propertyType, or the 5-year window rolling
++    # past a series' only month). The delta only publishes rows present in the current computation, so without
++    # this their ES arrays would never be touched again and keep stale values. load() removes those metric
++    # fields from the affected docs. Long format, columns: geog_id, propertyType (None == ALL), metric.
++    self.vanished_sold_metrics = None
++
++    # Guard against mass-clearing when the current computation is unexpectedly small (e.g. an empty or truncated
++    # IMS extract): transform raises (fail loud, manual rerun) instead of removing sold metrics from many docs.
++    # Normal month-to-month vanishing is ~0-0.2% of series. Both limits must be exceeded to trip the guard.
++    self.VANISHED_SERIES_GUARD_MAX_FRACTION = 0.05
++    self.VANISHED_SERIES_GUARD_MIN_COUNT = 50
++
+   def extract(self, from_cache=False):
+     super().extract(from_cache=from_cache)
+   
+@@ -221,6 +234,8 @@ class SoldMedianMetricsProcessor(BaseETLProcessor):
+         self.diff_quarterly_over_ask_series = self.cache.get(f"{self.cache_prefix}{self.job_id}_diff_quarterly_over_ask_series")
+         self.diff_quarterly_below_ask_series = self.cache.get(f"{self.cache_prefix}{self.job_id}_diff_quarterly_below_ask_series")
+         self.diff_quarterly_sold_listing_count_series = self.cache.get(f"{self.cache_prefix}{self.job_id}_diff_quarterly_sold_listing_count_series")
++      # May be None for a checkpoint written before this was added; load treats None as nothing to clear.
++      self.vanished_sold_metrics = self.cache.get(f"{self.cache_prefix}{self.job_id}_vanished_sold_metrics")
+       return
+ 
+     try:
+@@ -291,6 +306,27 @@ class SoldMedianMetricsProcessor(BaseETLProcessor):
+           self.diff_quarterly_below_ask_series = self._get_delta_dataframe(self.final_quarterly_below_ask_series, prev_quarterly_below_ask_series)
+           self.diff_quarterly_sold_listing_count_series = self._get_delta_dataframe(self.final_quarterly_sold_listing_count_series, prev_quarterly_sold_listing_count_series)
+ 
++      # Series that had data last run but none now: their ES fields must be removed (see __init__). Computed per
++      # metric from the same prev series the deltas use; a None prev (first run / new field) yields nothing.
++      vanished_inputs = [
++        ('median_sold_price', self.final_price_series, prev_price_series),
++        ('median_dom', self.final_dom_series, prev_dom_series),
++        ('over_ask_percentage', self.final_over_ask_series, prev_over_ask_series),
++        ('below_ask_percentage', self.final_below_ask_series, prev_below_ask_series),
++        ('sold_listing_count', self.final_sold_listing_count_series, prev_sold_listing_count_series),
++        ('median_sold_minus_ask', self.final_median_sold_minus_ask_series, prev_median_sold_minus_ask_series),
++      ]
++      if self.ENABLE_QUARTERLY_METRICS:
++        vanished_inputs += [
++          ('quarterly_median_sold_price', self.final_quarterly_price_series, prev_quarterly_price_series),
++          ('quarterly_median_dom', self.final_quarterly_dom_series, prev_quarterly_dom_series),
++          ('quarterly_over_ask_percentage', self.final_quarterly_over_ask_series, prev_quarterly_over_ask_series),
++          ('quarterly_below_ask_percentage', self.final_quarterly_below_ask_series, prev_quarterly_below_ask_series),
++          ('quarterly_sold_listing_count', self.final_quarterly_sold_listing_count_series, prev_quarterly_sold_listing_count_series),
++        ]
++      # Raises (before the caches below are overwritten) if implausibly many series vanished.
++      self.vanished_sold_metrics = self._get_vanished_sold_metrics(vanished_inputs)
++
+       self.logger.info(f'Prepared to update {len(self.diff_price_series)} price time series, '
+                          f'{len(self.diff_dom_series)} DOM time series, and '
+                          f'{len(self.diff_over_ask_series)} over-ask percentage time series, and '
+@@ -336,6 +372,7 @@ class SoldMedianMetricsProcessor(BaseETLProcessor):
+       self.cache.set(f"{self.cache_prefix}{self.job_id}_diff_below_ask_series", self.diff_below_ask_series)
+       self.cache.set(f"{self.cache_prefix}{self.job_id}_diff_sold_listing_count_series", self.diff_sold_listing_count_series)
+       self.cache.set(f"{self.cache_prefix}{self.job_id}_diff_median_sold_minus_ask_series", self.diff_median_sold_minus_ask_series)
++      self.cache.set(f"{self.cache_prefix}{self.job_id}_vanished_sold_metrics", self.vanished_sold_metrics)
+ 
+       if self.ENABLE_QUARTERLY_METRICS:
+         self.diff_quarterly_price_series.reset_index(drop=True, inplace=True)
+@@ -706,6 +743,8 @@ class SoldMedianMetricsProcessor(BaseETLProcessor):
+     self.diff_quarterly_below_ask_series = None
+     self.diff_quarterly_sold_listing_count_series = None
+ 
++    self.vanished_sold_metrics = None
++
+     self.logger.info("Instance variables reset.")
+ 
+     # Remove selected metrics from ES if specified
+@@ -1515,7 +1554,132 @@ class SoldMedianMetricsProcessor(BaseETLProcessor):
+     self.logger.info(f"Successfully updated {success} docs")
+     if failed: self.logger.error(f"Failed to update {len(failed)} docs")
+ 
+-    return success, failed
++    # Remove fields of series that vanished from the current computation (never part of the diff_* series).
++    clear_success, clear_failed = self._clear_vanished_sold_metrics()
++
++    return success + clear_success, failed + clear_failed
++
++  def _get_vanished_keys(self, current_df, prev_df) -> pd.DataFrame:
++    """
++    Return the (geog_id, propertyType) keys that have at least one non-NaN period value in prev_df but none in
++    current_df: their ES array is never rewritten by the delta, which only covers rows of current_df.
++    Period columns are those starting with '20' ('YYYY-MM' monthly, 'YYYYQn' quarterly), as in the ES writer.
++    A row kept in current_df with only NaN values counts as vanished (_get_delta_dataframe drops such rows too).
++    propertyType None/NaN (== ALL) is normalized to None.
++    """
++    def keys_with_data(df):
++      if df is None or df.empty:
++        return set()
++      period_cols = [c for c in df.columns if str(c).startswith('20')]
++      if not period_cols:
++        return set()
++      has_data = df[period_cols].notna().any(axis=1)
++      return {(geog_id, None if pd.isna(property_type) else property_type)
++              for geog_id, property_type in df.loc[has_data, ['geog_id', 'propertyType']].itertuples(index=False)}
++
++    vanished = sorted(keys_with_data(prev_df) - keys_with_data(current_df), key=lambda k: (k[0], k[1] or ''))
++    return pd.DataFrame(vanished, columns=['geog_id', 'propertyType'])
++
++  def _get_vanished_sold_metrics(self, inputs) -> pd.DataFrame:
++    """
++    inputs: list of (es_metric_field, current_df, prev_df). Entries with prev_df None are skipped.
++    Returns the long-format vanished series (columns geog_id, propertyType, metric).
++
++    Raises ValueError (fail loud, before transform overwrites the cached series) if more than
++    VANISHED_SERIES_GUARD_MIN_COUNT docs and more than VANISHED_SERIES_GUARD_MAX_FRACTION of the previous series
++    would lose sold metrics: that points to a bad/partial extract rather than real data changes.
++    """
++    frames = []
++    n_prev = 0
++    for metric, current_df, prev_df in inputs:
++      if prev_df is None:
++        continue
++      n_prev = max(n_prev, len(prev_df))
++      keys = self._get_vanished_keys(current_df, prev_df)
++      if not keys.empty:
++        keys['metric'] = metric
++        frames.append(keys)
++
++    if not frames:
++      self.logger.info("No sold-metric series vanished since the previous run.")
++      return pd.DataFrame(columns=['geog_id', 'propertyType', 'metric'])
++
++    vanished = pd.concat(frames, ignore_index=True)
++    n_docs = len(vanished[['geog_id', 'propertyType']].drop_duplicates())
++
++    if (n_docs > self.VANISHED_SERIES_GUARD_MIN_COUNT and
++        n_docs > self.VANISHED_SERIES_GUARD_MAX_FRACTION * n_prev):
++      msg = (f"{n_docs} of {n_prev} previously computed (geog_id, propertyType) series for {self.prov_code} have no "
++             f"data in this run's computation - above the guard ({self.VANISHED_SERIES_GUARD_MAX_FRACTION:.0%} and "
++             f"{self.VANISHED_SERIES_GUARD_MIN_COUNT} docs). Refusing to remove their sold metrics from ES; check the "
++             f"IMS extract. If the drop is genuine, raise VANISHED_SERIES_GUARD_MAX_FRACTION and rerun.")
++      self.logger.error(msg)
++      raise ValueError(msg)
++
++    sample = ', '.join(f"{g}_{'ALL' if pt is None else pt}"
++                       for g, pt in vanished[['geog_id', 'propertyType']].drop_duplicates().head(10).itertuples(index=False))
++    self.logger.info(f"{len(vanished)} sold-metric series on {n_docs} docs vanished since the previous run "
++                     f"(by metric: {vanished['metric'].value_counts().to_dict()}). Sample docs: {sample}")
++    return vanished
++
++  def _clear_vanished_sold_metrics(self):
++    """
++    Remove the metric fields listed in self.vanished_sold_metrics from their mkt_trends docs (one update per doc).
++    No upsert: a missing doc has nothing to clear and is skipped. A doc where none of the fields is present
++    (e.g. a rerun) is a noop. Returns (success_count, failures) like update_mkt_trends_ts_index.
++    """
++    vanished = self.vanished_sold_metrics
++    if vanished is None or vanished.empty:
++      return 0, []
++
++    vanished = vanished.copy()
++    vanished['property_type_id'] = vanished['propertyType'].where(vanished['propertyType'].notna(), 'ALL')
++    fields_by_doc = vanished.groupby(['geog_id', 'property_type_id'])['metric'].apply(lambda s: sorted(set(s)))
++    last_updated = self.get_current_datetime().isoformat()
++    index_name = self.datastore.mkt_trends_index_name
++
++    def generate_actions():
++      for (geog_id, property_type_id), fields in fields_by_doc.items():
++        yield {
++          "_op_type": "update",
++          "_index": index_name,
++          "_id": f"{geog_id}_{property_type_id}",
++          "script": {
++            "source": """
++            boolean changed = false;
++            if (ctx._source.metrics != null) {
++              for (String f : params.fields) {
++                if (ctx._source.metrics.containsKey(f)) {
++                  ctx._source.metrics.remove(f);
++                  changed = true;
++                }
++              }
++            }
++            if (changed) {
++              ctx._source.last_updated = params.last_updated;
++            } else {
++              ctx.op = 'noop';
++            }
++            """,
++            "params": {"fields": fields, "last_updated": last_updated}
++          }
++        }
++
++    success, failed = bulk(self.datastore.es, generate_actions(), raise_on_error=False, raise_on_exception=False)
++
++    def is_missing(failure):
++      error = failure.get('update', {}).get('error')
++      return isinstance(error, dict) and error.get('type') == 'document_missing_exception'
++
++    missing = [f for f in failed if is_missing(f)]
++    other_failed = [f for f in failed if not is_missing(f)]
++    if missing:
++      self.logger.warning(f"{len(missing)} docs not found while clearing vanished sold metrics; skipped.")
++    self.logger.info(f"Cleared vanished sold metrics on {success} of {len(fields_by_doc)} docs.")
++    if other_failed:
++      self.logger.error(f"Failed to clear vanished sold metrics on {len(other_failed)} docs")
++
++    return success, other_failed
+ 
+   
+   def delete_all_mkt_trends_ts(self):
+@@ -1674,6 +1838,7 @@ class SoldMedianMetricsProcessor(BaseETLProcessor):
+     self.cache.delete(f"{self.cache_prefix}{self.job_id}_diff_below_ask_series")
+     self.cache.delete(f"{self.cache_prefix}{self.job_id}_diff_sold_listing_count_series")
+     self.cache.delete(f"{self.cache_prefix}{self.job_id}_diff_median_sold_minus_ask_series")
++    self.cache.delete(f"{self.cache_prefix}{self.job_id}_vanished_sold_metrics")
+ 
+     if self.ENABLE_QUARTERLY_METRICS:
+       self.cache.delete(f"{self.cache_prefix}{self.job_id}_diff_quarterly_price_series")
+diff --git a/tests/test_vanished_sold_metrics.py b/tests/test_vanished_sold_metrics.py
+new file mode 100644
+index 0000000..e037af9
+--- /dev/null
++++ b/tests/test_vanished_sold_metrics.py
+@@ -0,0 +1,398 @@
++"""
++Unit tests for clearing sold metrics of series that vanished from the current computation
++(SoldMedianMetricsProcessor: _get_vanished_keys, _get_vanished_sold_metrics, transform wiring,
++_clear_vanished_sold_metrics).
++
++Background: the transform delta only publishes rows present in the current computation, so a
++(geog_id, propertyType) series that had data last run but none now was never rewritten in ES and kept
++stale values (e.g. g30_dpwwn0s2_CONDO 2026-05 after its listings were reclassified to DETACHED/OTHER).
++
++Fully mocked: no Elasticsearch, no file cache, no .env, no email.
++
++Run (from the repo root):
++  python -m unittest tests/test_vanished_sold_metrics.py
++"""
++import logging
++import unittest
++from datetime import datetime
++from unittest import mock
++
++import numpy as np
++import pandas as pd
++
++import realestate_analytics.etl.historic_sold_median_metrics as hist_mod
++from realestate_analytics.etl.historic_sold_median_metrics import SoldMedianMetricsProcessor
++
++logging.disable(logging.CRITICAL)
++
++PREFIX = 'SoldMedianMetricsProcessor/'
++JOB_ID = 'hist_median_metrics_test'
++MONTHLY_FIELDS = ['median_sold_price', 'median_dom', 'over_ask_percentage', 'below_ask_percentage',
++                  'sold_listing_count', 'median_sold_minus_ask']
++FINAL_ATTRS = ['final_price_series', 'final_dom_series', 'final_over_ask_series', 'final_below_ask_series',
++               'final_sold_listing_count_series', 'final_median_sold_minus_ask_series']
++CACHE_SUFFIXES = ['price', 'dom', 'over_ask', 'below_ask', 'sold_listing_count', 'median_sold_minus_ask']
++
++
++class DictCache:
++  def __init__(self, data=None):
++    self.data = dict(data or {})
++
++  def get(self, key):
++    return self.data.get(key)
++
++  def set(self, key, value):
++    self.data[key] = value
++
++  def delete(self, key):
++    self.data.pop(key, None)
++
++
++def make_processor(cache=None):
++  """SoldMedianMetricsProcessor without __init__ (no ES, no file cache, no geog validator)."""
++  p = object.__new__(SoldMedianMetricsProcessor)
++  p.logger = logging.getLogger('test')
++  p.prov_code = 'ON'
++  p.job_id = JOB_ID
++  p.cache_prefix = PREFIX
++  p.ENABLE_QUARTERLY_METRICS = False
++  p.VANISHED_SERIES_GUARD_MAX_FRACTION = 0.05
++  p.VANISHED_SERIES_GUARD_MIN_COUNT = 50
++  p.vanished_sold_metrics = None
++  p.datastore = mock.Mock()
++  p.datastore.mkt_trends_index_name = 'rlp_mkt_trends_current'
++  p.cache = cache if cache is not None else DictCache()
++  p.get_current_datetime = lambda: datetime(2026, 12, 13, 8, 0)
++  p._was_success = lambda stage: False
++  p._mark_success = mock.Mock()
++  return p
++
++
++def series(rows, months=('2026-04', '2026-05')):
++  """rows: list of (geog_id, propertyType, [values per month])."""
++  data = {'geog_id': [r[0] for r in rows], 'propertyType': [r[1] for r in rows]}
++  for i, m in enumerate(months):
++    data[m] = [r[2][i] for r in rows]
++  df = pd.DataFrame(data)
++  df['geo_level'] = [int(g.split('_')[0][1:]) for g in df['geog_id']]
++  return df
++
++
++class TestGetVanishedKeys(unittest.TestCase):
++  def setUp(self):
++    self.p = make_processor()
++
++  def keys(self, df):
++    return list(df.itertuples(index=False, name=None))
++
++  def test_row_in_prev_but_not_current_is_vanished(self):
++    prev = series([('g30_a', 'CONDO', [np.nan, 500000.0]), ('g30_a', None, [400000.0, 500000.0])])
++    curr = series([('g30_a', None, [400000.0, 510000.0])])
++    self.assertEqual(self.keys(self.p._get_vanished_keys(curr, prev)), [('g30_a', 'CONDO')])
++
++  def test_new_and_kept_rows_are_not_vanished(self):
++    prev = series([('g30_a', 'CONDO', [1.0, 2.0])])
++    curr = series([('g30_a', 'CONDO', [1.0, 3.0]), ('g30_b', 'CONDO', [5.0, np.nan])])
++    self.assertTrue(self.p._get_vanished_keys(curr, prev).empty)
++
++  def test_all_property_type_none_and_nan_match(self):
++    # ALL rows may come back from cache with None or NaN; they must be treated as the same key.
++    prev = series([('g30_a', None, [1.0, 2.0])])
++    curr = series([('g30_a', np.nan, [1.0, 2.0])])
++    self.assertTrue(self.p._get_vanished_keys(curr, prev).empty)
++    vanished = self.p._get_vanished_keys(series([]), prev)
++    self.assertEqual(self.keys(vanished), [('g30_a', None)])
++
++  def test_row_kept_with_only_nan_values_is_vanished(self):
++    prev = series([('g30_a', 'CONDO', [1.0, 2.0])])
++    curr = series([('g30_a', 'CONDO', [np.nan, np.nan])])
++    self.assertEqual(self.keys(self.p._get_vanished_keys(curr, prev)), [('g30_a', 'CONDO')])
++
++  def test_prev_row_without_data_is_ignored(self):
++    prev = series([('g30_a', 'CONDO', [np.nan, np.nan])])
++    self.assertTrue(self.p._get_vanished_keys(series([]), prev).empty)
++
++  def test_month_rollover_drops_series_whose_only_month_left_the_window(self):
++    prev = series([('g30_a', 'CONDO', [1.0, np.nan]), ('g30_b', 'CONDO', [1.0, 2.0])], months=('2021-12', '2022-01'))
++    curr = series([('g30_b', 'CONDO', [2.0, 3.0])], months=('2022-01', '2022-02'))
++    self.assertEqual(self.keys(self.p._get_vanished_keys(curr, prev)), [('g30_a', 'CONDO')])
++
++  def test_empty_current_without_period_columns(self):
++    prev = series([('g30_a', 'CONDO', [1.0, 2.0])])
++    curr = pd.DataFrame(columns=['geog_id', 'propertyType', 'geo_level'])
++    self.assertEqual(self.keys(self.p._get_vanished_keys(curr, prev)), [('g30_a', 'CONDO')])
++
++  def test_quarterly_columns(self):
++    prev = series([('g30_a', 'CONDO', [1.0, 2.0])], months=('2026Q1', '2026Q2'))
++    curr = series([], months=('2026Q1', '2026Q2'))
++    self.assertEqual(self.keys(self.p._get_vanished_keys(curr, prev)), [('g30_a', 'CONDO')])
++
++
++def prev_cache(prev_df):
++  return DictCache({f'{PREFIX}on_five_years_{s}_series': prev_df.copy() for s in CACHE_SUFFIXES})
++
++
++class TestTransformWiring(unittest.TestCase):
++  PREV = series([
++    ('g30_dpwwn0s2', 'CONDO', [np.nan, 650000.0]),    # vanishes: listings reclassified
++    ('g30_dpwwn0s2', None, [700000.0, 680000.0]),     # kept, value changes
++    ('g30_c28hwemz', None, [500000.0, np.nan]),       # vanishes: zero IMS sales now
++    ('g30_keep', None, [1.0, 2.0]),                   # kept, unchanged
++  ])
++  CURR = series([
++    ('g30_dpwwn0s2', None, [700000.0, 690000.0]),
++    ('g30_keep', None, [1.0, 2.0]),
++  ])
++
++  def run_transform(self, cache, curr):
++    p = make_processor(cache)
++    def fake_compute():
++      for attr in FINAL_ATTRS:
++        setattr(p, attr, curr.copy())
++    p.compute_5_year_metrics = fake_compute
++    p.transform()
++    return p
++
++  def test_vanished_series_detected_for_all_monthly_metrics_and_checkpointed(self):
++    cache = prev_cache(self.PREV)
++    p = self.run_transform(cache, self.CURR)
++
++    # Existing delta behaviour unchanged: only the changed kept row is published.
++    self.assertEqual(p.diff_price_series[['geog_id', 'propertyType']].values.tolist(), [['g30_dpwwn0s2', None]])
++
++    v = p.vanished_sold_metrics
++    expected = {(g, pt, m) for g, pt in [('g30_c28hwemz', None), ('g30_dpwwn0s2', 'CONDO')] for m in MONTHLY_FIELDS}
++    self.assertEqual(set(v.itertuples(index=False, name=None)), expected)
++    self.assertIs(cache.get(f'{PREFIX}{JOB_ID}_vanished_sold_metrics'), v)
++    p._mark_success.assert_called_once_with('transform')
++
++  def test_no_prev_cache_means_nothing_vanished(self):
++    p = self.run_transform(DictCache(), self.CURR)
++    self.assertTrue(p.vanished_sold_metrics.empty)
++
++  def test_resume_loads_checkpoint_and_tolerates_missing_one(self):
++    p = make_processor(DictCache())
++    p._was_success = lambda stage: True
++    p.transform()
++    self.assertIsNone(p.vanished_sold_metrics)          # pre-upgrade checkpoint: nothing to clear
++
++    checkpoint = pd.DataFrame([('g30_a', None, 'median_dom')], columns=['geog_id', 'propertyType', 'metric'])
++    p = make_processor(DictCache({f'{PREFIX}{JOB_ID}_vanished_sold_metrics': checkpoint}))
++    p._was_success = lambda stage: True
++    p.transform()
++    self.assertIs(p.vanished_sold_metrics, checkpoint)
++
++  def test_guard_raises_on_mass_vanish_and_keeps_prev_cache(self):
++    prev = series([(f'g30_{i:04d}', None, [1.0, 2.0]) for i in range(200)])
++    cache = prev_cache(prev)
++    empty = pd.DataFrame(columns=['geog_id', 'propertyType', 'geo_level'])   # e.g. empty IMS extract
++    with self.assertRaises(ValueError):
++      self.run_transform(cache, empty)
++    # Prev series must not have been overwritten by the empty computation, nor a checkpoint written.
++    self.assertEqual(len(cache.get(f'{PREFIX}on_five_years_price_series')), 200)
++    self.assertIsNone(cache.get(f'{PREFIX}{JOB_ID}_vanished_sold_metrics'))
++
++  def test_guard_needs_both_fraction_and_min_count(self):
++    p = make_processor()
++    prev = series([(f'g30_{i:04d}', None, [1.0, 2.0]) for i in range(40)])
++    # 40 of 40 vanished (100%) but under the min count of 50: small provinces are not blocked.
++    v = p._get_vanished_sold_metrics([('median_sold_price', series([]), prev)])
++    self.assertEqual(len(v), 40)
++
++    prev = series([(f'g30_{i:04d}', None, [1.0, 2.0]) for i in range(2000)])
++    curr = prev.iloc[60:]                                # 60 vanished = 3% of 2000: under the fraction
++    v = p._get_vanished_sold_metrics([('median_sold_price', curr, prev)])
++    self.assertEqual(len(v), 60)
++
++    curr = prev.iloc[120:]                               # 120 vanished = 6%: trips the guard
++    with self.assertRaises(ValueError):
++      p._get_vanished_sold_metrics([('median_sold_price', curr, prev)])
++
++
++class TestClearVanishedSoldMetrics(unittest.TestCase):
++  def run_clear(self, vanished, bulk_result=None):
++    p = make_processor()
++    p.vanished_sold_metrics = vanished
++    captured = []
++    def fake_bulk(es, actions, **kw):
++      captured.extend(actions)
++      return bulk_result if bulk_result is not None else (len(captured), [])
++    with mock.patch.object(hist_mod, 'bulk', side_effect=fake_bulk) as bulk:
++      result = p._clear_vanished_sold_metrics()
++    return result, captured, bulk
++
++  def test_nothing_to_clear(self):
++    for vanished in [None, pd.DataFrame(columns=['geog_id', 'propertyType', 'metric'])]:
++      with self.subTest(vanished=type(vanished)):
++        result, _, bulk = self.run_clear(vanished)
++        self.assertEqual(result, (0, []))
++        bulk.assert_not_called()
++
++  def test_one_update_per_doc_removing_only_its_fields(self):
++    vanished = pd.DataFrame([
++      ('g30_c28hwemz', None, 'median_sold_price'),
++      ('g30_c28hwemz', None, 'median_dom'),
++      ('g30_dpwwn0s2', 'CONDO', 'median_sold_minus_ask'),
++      ('g30_x', np.nan, 'sold_listing_count'),
++    ], columns=['geog_id', 'propertyType', 'metric'])
++    result, actions, _ = self.run_clear(vanished)
++
++    self.assertEqual(result, (3, []))
++    by_id = {a['_id']: a for a in actions}
++    self.assertEqual(set(by_id), {'g30_c28hwemz_ALL', 'g30_dpwwn0s2_CONDO', 'g30_x_ALL'})
++    self.assertEqual(by_id['g30_c28hwemz_ALL']['script']['params']['fields'], ['median_dom', 'median_sold_price'])
++    self.assertEqual(by_id['g30_dpwwn0s2_CONDO']['script']['params']['fields'], ['median_sold_minus_ask'])
++    for a in actions:
++      self.assertEqual(a['_op_type'], 'update')
++      self.assertEqual(a['_index'], 'rlp_mkt_trends_current')
++      self.assertNotIn('upsert', a)                    # never create a doc just to clear it
++      self.assertEqual(a['script']['params']['last_updated'], '2026-12-13T08:00:00')
++
++  def test_missing_docs_are_not_failures(self):
++    vanished = pd.DataFrame([('g30_a', None, 'median_dom'), ('g30_b', None, 'median_dom')],
++                            columns=['geog_id', 'propertyType', 'metric'])
++    missing = {'update': {'_id': 'g30_a_ALL', 'error': {'type': 'document_missing_exception'}}}
++    other = {'update': {'_id': 'g30_b_ALL', 'error': {'type': 'version_conflict_engine_exception'}}}
++    result, _, _ = self.run_clear(vanished, bulk_result=(0, [missing, other]))
++    self.assertEqual(result, (0, [other]))
++
++
++# ---------------------------------------------------------------------------------------------------------------
++# Acceptance ("fair") test: after every run, the sold metrics in ES must equal the statistics computed directly from
++# the IMS sold listings as they exist now - including after corrections (reclassified propertyType, deleted
++# listings, fixed prices) and after the 5-year window rolls. Runs the real compute_5_year_metrics -> transform
++# (incl. the unchanged _get_delta_dataframe) -> update_mkt_trends_ts_index over several runs against a fake ES.
++# ---------------------------------------------------------------------------------------------------------------
++
++def listing(_id, guid, pt, month, sold, ask=None, dom=10):
++  return {'_id': _id, 'guid': guid, 'propertyType': pt, 'lastTransition': pd.Timestamp(f'{month}-15'),
++          'soldPrice': float(sold), 'price': np.nan if ask is None else float(ask), 'daysOnMarket': float(dom)}
++
++
++def expected_from_listings(listings, now):
++  """Independent reference: {doc_id: {field: {month: value}}} for the 3 metrics checked by value, plus the set of
++  doc ids that must carry ANY monthly sold field (all 6 exist exactly where a series has data)."""
++  import statistics
++  start = (pd.Timestamp(now.year, now.month, 1) - pd.DateOffset(months=60))
++  groups = {}
++  for l in listings:
++    if not (start <= l['lastTransition'] < pd.Timestamp(now.date())):
++      continue
++    month = l['lastTransition'].strftime('%Y-%m')
++    for g in l['guid'].split(','):
++      for pt in (l['propertyType'], 'ALL'):
++        groups.setdefault((f'{g}_{pt}', month), []).append(l)
++  exp = {}
++  for (doc_id, month), ls in groups.items():
++    d = exp.setdefault(doc_id, {'median_sold_price': {}, 'sold_listing_count': {}, 'median_sold_minus_ask': {}})
++    d['median_sold_price'][month] = float(statistics.median(l['soldPrice'] for l in ls))
++    d['sold_listing_count'][month] = len(ls)
++    gaps = [l['soldPrice'] - l['price'] for l in ls if not np.isnan(l['price'])]
++    if gaps:
++      d['median_sold_minus_ask'][month] = float(np.round(statistics.median(gaps)))
++  return exp
++
++
++class FakeES:
++  """Applies the processor's bulk update actions the way the painless scripts do."""
++  def __init__(self):
++    self.docs = {}
++
++  def bulk(self, es, actions, **kw):
++    ok, failed = 0, []
++    for a in actions:
++      params = a['script']['params']
++      if 'new_metrics' in params:                      # monthly/quarterly writer: replace whole array (upsert)
++        self.docs.setdefault(a['_id'], {'metrics': {}})['metrics'].update(params['new_metrics'])
++        ok += 1
++      elif a['_id'] not in self.docs:                  # clear step: no upsert
++        failed.append({'update': {'_id': a['_id'], 'error': {'type': 'document_missing_exception'}}})
++      else:
++        for f in params['fields']:
++          self.docs[a['_id']]['metrics'].pop(f, None)
++        ok += 1
++    return ok, failed
++
++
++class TestEsMatchesImsAfterEveryRun(unittest.TestCase):
++  RUNS = [
++    # (run date, IMS sold listings as they exist on that date)
++    (datetime(2026, 6, 10), [
++      listing('L1', 'g30_dpwwn0s2,g10_on', 'CONDO', '2026-05', 650000, 640000),
++      listing('L2', 'g30_dpwwn0s2,g10_on', 'DETACHED', '2026-05', 900000, 880000),
++      listing('L3', 'g30_c28hwemz,g10_on', 'DETACHED', '2026-04', 500000, 510000),
++      listing('L4', 'g30_old', 'DETACHED', '2021-06', 300000, 300000),     # only month = oldest in window
++      listing('L5', 'g30_noask', 'CONDO', '2026-03', 400000),               # no ask price
++    ]),
++    # CSV correction: L1 reclassified CONDO -> DETACHED, L3 deleted, L5 gets an ask price; new L6.
++    (datetime(2026, 6, 11), [
++      listing('L1', 'g30_dpwwn0s2,g10_on', 'DETACHED', '2026-05', 650000, 640000),
++      listing('L2', 'g30_dpwwn0s2,g10_on', 'DETACHED', '2026-05', 900000, 880000),
++      listing('L4', 'g30_old', 'DETACHED', '2021-06', 300000, 300000),
++      listing('L5', 'g30_noask', 'CONDO', '2026-03', 400000, 390000),
++      listing('L6', 'g30_new', 'OTHER', '2026-05', 700000, 700000),
++    ]),
++    # Month rolls: 2021-06 leaves the window (g30_old vanishes); L5 loses its ask price again (minus_ask vanishes
++    # while the row stays); L3 comes back as CONDO.
++    (datetime(2026, 7, 2), [
++      listing('L1', 'g30_dpwwn0s2,g10_on', 'DETACHED', '2026-05', 650000, 640000),
++      listing('L2', 'g30_dpwwn0s2,g10_on', 'DETACHED', '2026-05', 900000, 880000),
++      listing('L3', 'g30_c28hwemz,g10_on', 'CONDO', '2026-04', 500000, 510000),
++      listing('L4', 'g30_old', 'DETACHED', '2021-06', 300000, 300000),
++      listing('L5', 'g30_noask', 'CONDO', '2026-03', 400000),
++      listing('L6', 'g30_new', 'OTHER', '2026-05', 700000, 700000),
++    ]),
++  ]
++
++  def run_all(self, clear_enabled=True):
++    cache, fake_es = DictCache(), FakeES()
++    fake_es.docs['g30_c28hwemz_ALL'] = {'metrics': {'last_mth_median_asking_price': [{'month': '2026-05', 'value': 1.0}]}}
++    mismatches = []
++    for now, listings in self.RUNS:
++      p = make_processor(cache)
++      p.get_current_datetime = lambda now=now: now
++      p.geog_id_validator = mock.Mock(bypass_mode=True)
++      p.BATCH_SIZE_MONTHS = 12
++      p.OVER_ASK_PERC_ROUND_DIGITS = p.BELOW_ASK_PERC_ROUND_DIGITS = 2
++      p.sold_listing_df = pd.DataFrame(listings)
++      if not clear_enabled:
++        p._clear_vanished_sold_metrics = lambda: (0, [])
++      with mock.patch.object(hist_mod, 'bulk', side_effect=fake_es.bulk):
++        p.transform()
++        p.update_mkt_trends_ts_index()
++      mismatches += [(now.date(), m) for m in self.compare(fake_es, expected_from_listings(listings, now))]
++    return fake_es, mismatches
++
++  def compare(self, fake_es, exp):
++    out = []
++    for doc_id in sorted(set(fake_es.docs) | set(exp)):
++      metrics = fake_es.docs.get(doc_id, {}).get('metrics', {})
++      for field in MONTHLY_FIELDS:
++        got = {e['month']: e['value'] for e in metrics.get(field, [])}
++        want = exp.get(doc_id, {}).get(field)
++        # Compared by value: a missing field and an empty array both mean "no data". (A full publish - first run
++        # or month roll - writes [] for a row whose metric is all NaN; the changed-row delta path drops such rows.
++        # That pre-existing representation difference is not a statistics mismatch.)
++        if want is None:                               # other 3 fields: data exactly where the series has data
++          want_present = doc_id in exp
++          if bool(got) != want_present:
++            out.append((doc_id, field, sorted(got), 'present' if want_present else 'absent'))
++        elif got != want:
++          out.append((doc_id, field, got, want))
++    return out
++
++  def test_es_equals_statistics_from_current_ims_after_every_run(self):
++    fake_es, mismatches = self.run_all()
++    self.assertEqual(mismatches, [])
++    # Non-sold metrics on a doc that lost its sold series are untouched.
++    self.assertIn('last_mth_median_asking_price', fake_es.docs['g30_c28hwemz_ALL']['metrics'])
++
++  def test_control_without_clearing_leaves_stale_values(self):
++    # Pre-fix behaviour: the same scenario leaves stale sold metrics behind (proves the test has teeth).
++    _, mismatches = self.run_all(clear_enabled=False)
++    stale_docs = {m[1][0] for m in mismatches}
++    self.assertTrue({'g30_dpwwn0s2_CONDO', 'g30_c28hwemz_DETACHED', 'g30_old_DETACHED'} <= stale_docs, stale_docs)
++
++
++if __name__ == '__main__':
++  unittest.main()

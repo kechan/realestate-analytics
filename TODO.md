@@ -28,6 +28,8 @@
 
   **Action needed:** (1) whenever a new geog_id level/tier is added to what we support or track, regenerate/update `geo_collection.dill` to include it as part of that work, not as an afterthought; (2) audit whether `g37` (and any other currently-uncovered levels) are actually meant to be tracked in `rlp_mkt_trends_current` today — if not tracked, the drops are currently harmless as-is.
 
+- **[LOW PRIORITY — known & accepted, fix case by case] Stale sold metrics stay in `rlp_mkt_trends_current` when a (geog_id, propertyType) series disappears from `SoldMedianMetricsProcessor`'s computation.** The delta (`_get_delta_dataframe`) only publishes rows still present, so a series that loses all its sales (an IMS CSV correction reclassifies or deletes its only listing, or its only month rolls out of the 5-year window) keeps its old arrays forever. **PROD 2026-12-13:** 81 docs (0.28%; ON 35, MB 14, AB 13, BC 9, NS 7, QC 3). Each is a single-month series with only 1–2 sales, so they were judged too thin to matter and a general fix too risky for now. A tested fix (with a fail-loud guard against mass clearing) is kept unapplied as a patch; it would not clean up the existing 81, which would need a one-off reconciliation. Full root cause, numbers, doc list, manual per-doc fix and options: **[docs/STALE_VANISHED_SOLD_SERIES.md](docs/STALE_VANISHED_SOLD_SERIES.md)**.
+
 - **Enhance `IMSPropertyTypeMapper` to use auxiliary attributes (sqft, price) as secondary signals** for ambiguous tuples where the 3-tuple alone is insufficient. Currently the mapper decides solely on `(Type, SubType, Style)` + Province, which causes systematic misclassification for a known pattern:
 
   **Example — `Residential / N/R / 3-storey` in Ontario:**
